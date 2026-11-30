@@ -28,7 +28,6 @@ if sys.platform == "win32":
 
 from license_engine import (
     generate_license_key,
-    generate_server_lease_token,
     verify_license_key,
     register_custom_key,
     revoke_license_key,
@@ -43,6 +42,8 @@ from license_engine import (
     sync_and_load_admin_history,
     sync_online_keys,
     extend_license_key,
+    update_license_expiry,
+    push_online_registry,
     push_online_registry_async,
     ADMIN_HISTORY_FILE,
     GENERATED_KEYS_LOG,
@@ -50,7 +51,10 @@ from license_engine import (
     REVOKED_KEYS_FILE,
     get_heartbeat_config,
     save_heartbeat_config,
-    push_all_to_cloud_sheet
+    push_all_to_cloud_sheet,
+    generate_server_lease_token,
+    get_server_lease_status,
+    clear_server_active_devices,
 )
 
 admin_app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="")
@@ -70,10 +74,14 @@ def serve_admin_page():
 
 @admin_app.route("/api/license/status")
 def admin_license_status():
+    lease_info = get_server_lease_status()
     return jsonify({
         "success": True,
         "hwid": get_machine_hwid(),
-        "require_license": is_license_required()
+        "require_license": is_license_required(),
+        "lease_signing_ready": lease_info.get("signing_key_ready", False),
+        "active_lease_keys": lease_info.get("active_lease_keys", 0),
+        "active_lease_devices": lease_info.get("active_lease_devices", 0),
     })
 
 @admin_app.route("/api/admin/keys", methods=["GET"])
@@ -90,14 +98,33 @@ def admin_export_txt():
         GENERATED_KEYS_LOG.write_text("# SN STUDIO - Generated Keys Log\n", encoding="utf-8")
     return send_file(str(GENERATED_KEYS_LOG.resolve()), as_attachment=True, download_name="SN_STUDIO_Generated_Keys.txt")
 
+def _get_json_body() -> dict:
+    """Safely parse JSON request body without raising on malformed or empty payloads."""
+    data = request.get_json(force=True, silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def _parse_nonneg_int(raw_value, default: int = 0):
+    """Parse non-negative integer inputs safely for license duration/day fields."""
+    if raw_value in (None, ""):
+        return default
+    try:
+        val = int(raw_value)
+        return val if val >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 @admin_app.route("/api/admin/generate-key", methods=["POST"])
 def admin_generate_key():
-    data = request.get_json(force=True) or {}
-    client_name = data.get("client_name", "").strip() or "Customer"
-    duration_days = int(data.get("duration_days", 0))
-    hwid = data.get("hwid") or None
-    plan = data.get("plan", "PRO")
-    custom_key = data.get("custom_key", "").strip()
+    data = _get_json_body()
+    client_name = str(data.get("client_name") or "").strip() or "Customer"
+    duration_days = _parse_nonneg_int(data.get("duration_days"), default=0)
+    if duration_days is None:
+        return jsonify({"success": False, "error": "Invalid duration_days value"}), 400
+    hwid = str(data.get("hwid") or "").strip() or None
+    plan = str(data.get("plan") or "PRO").strip() or "PRO"
+    custom_key = str(data.get("custom_key") or "").strip()
 
     if custom_key:
         record = register_custom_key(custom_key, client_name=client_name, duration_days=duration_days, hwid=hwid, plan=plan)
@@ -115,14 +142,16 @@ def admin_generate_key():
 
 @admin_app.route("/api/admin/custom-key", methods=["POST"])
 def admin_custom_key():
-    data = request.get_json(force=True) or {}
-    custom_key = data.get("custom_key", "").strip()
+    data = _get_json_body()
+    custom_key = str(data.get("custom_key") or "").strip()
     if not custom_key:
         return jsonify({"success": False, "error": "Please enter Custom Key"}), 400
-    client_name = data.get("client_name", "").strip() or "Customer"
-    duration_days = int(data.get("duration_days", 0))
-    hwid = data.get("hwid") or None
-    plan = data.get("plan", "CUSTOM")
+    client_name = str(data.get("client_name") or "").strip() or "Customer"
+    duration_days = _parse_nonneg_int(data.get("duration_days"), default=0)
+    if duration_days is None:
+        return jsonify({"success": False, "error": "Invalid duration_days value"}), 400
+    hwid = str(data.get("hwid") or "").strip() or None
+    plan = str(data.get("plan") or "CUSTOM").strip() or "CUSTOM"
     rec = register_custom_key(custom_key, client_name, duration_days, hwid, plan)
     try:
         push_online_registry_async()
@@ -134,7 +163,7 @@ def admin_custom_key():
 @admin_app.route("/api/admin/license-config", methods=["GET", "POST"])
 def admin_license_config():
     if request.method == "POST":
-        data = request.get_json(force=True) or {}
+        data = _get_json_body()
         req = bool(data.get("require_license", True))
         set_license_required(req)
         return jsonify({"success": True, "require_license": req})
@@ -142,9 +171,9 @@ def admin_license_config():
 
 @admin_app.route("/api/admin/revoke-key", methods=["POST"])
 def admin_revoke_key():
-    data = request.get_json(force=True) or {}
-    key = data.get("license_key", "").strip()
-    reason = data.get("reason", "Admin manual revoke")
+    data = _get_json_body()
+    key = str(data.get("license_key") or "").strip()
+    reason = str(data.get("reason") or "Admin manual revoke")
     if not key:
         return jsonify({"success": False, "error": "Please enter Key"}), 400
     ok, msg = revoke_license_key(key, reason)
@@ -152,8 +181,8 @@ def admin_revoke_key():
 
 @admin_app.route("/api/admin/unrevoke-key", methods=["POST"])
 def admin_unrevoke_key():
-    data = request.get_json(force=True) or {}
-    key = data.get("license_key", "").strip()
+    data = _get_json_body()
+    key = str(data.get("license_key") or "").strip()
     if not key:
         return jsonify({"success": False, "error": "Please enter Key"}), 400
     ok, msg = unrevoke_license_key(key)
@@ -161,8 +190,8 @@ def admin_unrevoke_key():
 
 @admin_app.route("/api/admin/delete-key", methods=["POST"])
 def admin_delete_key():
-    data = request.get_json(force=True) or {}
-    key = data.get("license_key", "").strip()
+    data = _get_json_body()
+    key = str(data.get("license_key") or "").strip()
     if not key:
         return jsonify({"success": False, "error": "Please enter Key"}), 400
     ok, msg = delete_license_key_record(key)
@@ -176,22 +205,53 @@ def admin_clear_all_keys():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
-@admin_app.route("/api/admin/extend-key", methods=["POST"])
-def admin_extend_key():
-    data = request.get_json(force=True) or {}
-    key = data.get("license_key", "").strip()
-    additional_days = int(data.get("additional_days", 30))
-    plan = data.get("plan")
-    auto_push = bool(data.get("auto_push", True))
-
+def _handle_expiry_update_request(default_mode: str = "add"):
+    """Shared handler for extending, reducing, or setting exact license expiration."""
+    data = _get_json_body()
+    key = str(data.get("license_key", "")).strip()
     if not key:
         return jsonify({"success": False, "error": "Please enter License Key"}), 400
 
-    ok, msg, enriched = extend_license_key(key, additional_days=additional_days, plan=plan)
-    if ok and auto_push:
-        push_online_registry_async()
+    mode = str(data.get("mode") or default_mode).strip().lower()
+    raw_days = data.get("days", data.get("additional_days", 0))
+    try:
+        days = int(raw_days) if raw_days not in (None, "") else 0
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "error": "Invalid days value"}), 400
 
-    return jsonify({"success": ok, "message": msg, "key_record": enriched})
+    exact_date = data.get("exact_date")
+    plan = data.get("plan")
+    auto_push = bool(data.get("auto_push", True))
+
+    if mode == "add" and "mode" not in data:
+        ok, msg, enriched = extend_license_key(key, additional_days=days, plan=plan)
+    else:
+        ok, msg, enriched = update_license_expiry(
+            key, mode=mode, days=days, exact_date=exact_date, plan=plan
+        )
+
+    cloud_synced = False
+    cloud_message = ""
+    if ok and auto_push:
+        cloud_synced, cloud_message = push_online_registry(wait=True)
+
+    return jsonify({
+        "success": ok,
+        "message": msg,
+        "key_record": enriched,
+        "cloud_synced": cloud_synced,
+        "cloud_message": cloud_message,
+    })
+
+
+@admin_app.route("/api/admin/extend-key", methods=["POST"])
+def admin_extend_key():
+    return _handle_expiry_update_request(default_mode="add")
+
+
+@admin_app.route("/api/admin/update-expiry", methods=["POST"])
+def admin_update_expiry():
+    return _handle_expiry_update_request(default_mode="set_days")
 
 @admin_app.route("/api/admin/sync-online", methods=["POST", "GET"])
 def admin_sync_online():
@@ -209,7 +269,7 @@ def admin_sync_online():
 @admin_app.route("/api/admin/heartbeat-config", methods=["GET", "POST"])
 def admin_heartbeat_config():
     if request.method == "POST":
-        data = request.get_json(force=True) or {}
+        data = _get_json_body()
         cfg = {
             "enabled": bool(data.get("enabled", True)),
             "webhook_url": str(data.get("webhook_url", "")).strip()
@@ -221,7 +281,7 @@ def admin_heartbeat_config():
 
 @admin_app.route("/api/admin/test-heartbeat", methods=["POST"])
 def admin_test_heartbeat():
-    data = request.get_json(force=True) or {}
+    data = _get_json_body()
     url = str(data.get("webhook_url", "")).strip()
     if not url:
         cfg = get_heartbeat_config()
@@ -312,26 +372,58 @@ def main():
     except KeyboardInterrupt:
         print("\nAdmin Server stopped.")
 
-if __name__ == "__main__":
-    main()
+@admin_app.route("/api/admin/lease-status", methods=["GET"])
+def admin_lease_status():
+    key = str(request.args.get("license_key") or "").strip().upper() or None
+    info = get_server_lease_status(license_key=key)
+    return jsonify({"success": True, **info})
+
+
+@admin_app.route("/api/admin/lease-release", methods=["POST"])
+def admin_lease_release():
+    data = _get_json_body()
+    key = str(data.get("license_key") or "").strip().upper() or None
+    cleared = clear_server_active_devices(license_key=key)
+    scope = f"Key {key}" if key else "all keys"
+    return jsonify({
+        "success": True,
+        "cleared_devices": cleared,
+        "message": f"Released {cleared} active device lock(s) for {scope}.",
+    })
+
 
 @admin_app.route("/api/server/authorize-lease", methods=["POST"])
 def server_authorize_lease():
-    data = request.get_json(force=True) or {}
-    key = data.get("license_key", "").strip()
-    hwid = data.get("hwid", "").strip()
-    plan = data.get("plan", "PRO")
+    data = _get_json_body()
+    key = str(data.get("license_key") or "").strip().upper()
+    hwid = str(data.get("hwid") or "").strip().upper()
+    plan = str(data.get("plan") or "PRO").strip() or "PRO"
 
     if not key or not hwid:
         return jsonify({"success": False, "error": "Missing license_key or hwid"}), 400
 
-    if key in get_revoked_keys():
+    revoked_set = {str(k).strip().upper() for k in (get_revoked_keys() or [])}
+    if key in revoked_set:
         return jsonify({"success": False, "error": "License key revoked by administrator"}), 403
 
     is_valid, msg, rec = verify_license_key(key, hwid)
     if not is_valid:
         return jsonify({"success": False, "error": msg}), 403
 
-    res = generate_server_lease_token(key, hwid, plan=rec.get("plan", plan))
+    resolved_plan = str((rec or {}).get("plan") or plan).strip() or "PRO"
+    res = generate_server_lease_token(key, hwid, plan=resolved_plan)
+    if not res.get("success"):
+        err_msg = str(res.get("error") or "Lease authorization failed")
+        err_lower = err_msg.lower()
+        if "rate limit" in err_lower:
+            status_code = 429
+        elif "private key" in err_lower or "signing failure" in err_lower:
+            status_code = 503
+        else:
+            status_code = 403
+        return jsonify(res), status_code
     return jsonify(res)
+
+if __name__ == "__main__":
+    main()
 

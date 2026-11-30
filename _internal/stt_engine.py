@@ -8,6 +8,7 @@ import os
 import re
 import io
 import json
+import time
 import wave
 import subprocess
 import urllib.request
@@ -56,41 +57,128 @@ try:
 except ImportError:
     NISAY_AVAILABLE = False
 
+try:
+    from nisay_translate import (
+        is_ai_key_bad,
+        mark_ai_key_bad,
+        is_ai_pool_bad,
+        mark_ai_pool_bad,
+        get_pool_signature,
+        is_nisay_circuit_open,
+    )
+except Exception:
+    def is_ai_key_bad(provider, key): return False
+    def mark_ai_key_bad(provider, key, ttl_sec=1800.0, reason=""): pass
+    def is_ai_pool_bad(provider, pool_sig): return False
+    def mark_ai_pool_bad(provider, pool_sig, ttl_sec=1800.0, reason=""): pass
+    def get_pool_signature(keys): return ""
+    def is_nisay_circuit_open(key=None): return False
+
+_VERIFIED_GROQ_KEYS: Dict[str, float] = {}
 
 
-def get_all_groq_keys() -> List[str]:
-    """Retrieve full active pool of Groq API keys across configs and built-ins."""
+def _get_groq_key_pool_raw() -> List[str]:
+    """Retrieve deduplicated candidate Groq API keys (user single key prioritized first)."""
     keys: List[str] = []
-    # 1. Check ai_provider_config.json
+    env_k = os.environ.get("GROQ_API_KEY", "").strip()
+    if env_k.startswith("gsk_"):
+        keys.append(env_k)
+
     for cand in [
         Path("data/ai_provider_config.json"),
         Path(__file__).resolve().parent / "data" / "ai_provider_config.json",
         Path.cwd() / "data" / "ai_provider_config.json"
     ]:
         if cand.exists():
+            found_in_cfg = False
             try:
                 with open(cand, "r", encoding="utf-8") as f:
                     cfg = json.load(f)
-                    k_list = cfg.get("groq_keys") or []
-                    for k in k_list:
-                        if k and str(k).startswith("gsk_") and k not in keys:
-                            keys.append(str(k).strip())
-                    g_single = cfg.get("groq_api_key")
-                    if g_single and str(g_single).startswith("gsk_") and g_single not in keys:
-                        keys.append(str(g_single).strip())
+                    g_single = str(cfg.get("groq_api_key") or "").strip()
+                    if g_single.startswith("gsk_") and g_single not in keys:
+                        keys.append(g_single)
+                        found_in_cfg = True
+                    for k in (cfg.get("groq_keys") or []):
+                        ks = str(k or "").strip()
+                        if ks.startswith("gsk_") and ks not in keys:
+                            keys.append(ks)
+                            found_in_cfg = True
             except Exception:
                 pass
-            if keys:
+            if found_in_cfg:
                 break
-    # 2. Add BUILTIN_GROQ_KEYS
+
     try:
         from translator import BUILTIN_GROQ_KEYS
         for k in BUILTIN_GROQ_KEYS:
-            if k and k not in keys:
-                keys.append(k)
+            ks = str(k or "").strip()
+            if ks.startswith("gsk_") and ks not in keys:
+                keys.append(ks)
     except Exception:
         pass
     return keys
+
+
+def get_all_groq_keys() -> List[str]:
+    """Retrieve currently healthy Groq API keys (skipping known 401 dead keys/pools)."""
+    raw_keys = _get_groq_key_pool_raw()
+    if not raw_keys:
+        return []
+    pool_sig = get_pool_signature(raw_keys)
+    if pool_sig and is_ai_pool_bad("groq", pool_sig):
+        return []
+    return [k for k in raw_keys if not is_ai_key_bad("groq", k)]
+
+
+def _probe_live_groq_keys(candidate_keys: List[str], pool_sig: str) -> List[str]:
+    """
+    Lightweight auth pre-check against /openai/v1/models before FFmpeg audio compression.
+    Prevents wasting time compressing/uploading 18MB audio against dead 401 key pools.
+    """
+    if not candidate_keys:
+        return []
+    now = time.time()
+    verified: List[str] = []
+    unverified: List[str] = []
+    for k in candidate_keys:
+        exp = _VERIFIED_GROQ_KEYS.get(k, 0.0)
+        if now < exp:
+            verified.append(k)
+        else:
+            unverified.append(k)
+    if verified:
+        return verified
+
+    consec_401 = 0
+    for k in unverified[:10]:
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/models",
+            headers={
+                "Authorization": f"Bearer {k}",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            }
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    _VERIFIED_GROQ_KEYS[k] = time.time() + 600.0
+                    verified.append(k)
+                    break
+        except urllib.error.HTTPError as he:
+            if he.code in (401, 403):
+                mark_ai_key_bad("groq", k, ttl_sec=1800.0, reason=f"http_{he.code}")
+                consec_401 += 1
+                if consec_401 >= 3:
+                    mark_ai_pool_bad("groq", pool_sig, ttl_sec=1800.0, reason="pool_401_exhausted")
+                    break
+            else:
+                verified.append(k)
+                break
+        except Exception:
+            verified.append(k)
+            break
+
+    return verified
 
 
 def transcribe_with_groq_whisper(audio_path: str, source_lang: str = "auto") -> List[Dict[str, Any]]:
@@ -101,9 +189,16 @@ def transcribe_with_groq_whisper(audio_path: str, source_lang: str = "auto") -> 
     if not os.path.exists(audio_path):
         return []
 
+    raw_pool = _get_groq_key_pool_raw()
+    pool_sig = get_pool_signature(raw_pool)
     available_keys = get_all_groq_keys()
     if not available_keys:
         return []
+
+    live_keys = _probe_live_groq_keys(available_keys, pool_sig)
+    if not live_keys:
+        return []
+    available_keys = live_keys
 
     proc_path = audio_path
     temp_compressed = None
@@ -201,6 +296,9 @@ def transcribe_with_groq_whisper(audio_path: str, source_lang: str = "auto") -> 
         except urllib.error.HTTPError as he:
             err_msg = he.read().decode('utf-8', errors='ignore')
             print(f"Groq Whisper HTTP {he.code}: {err_msg[:80]}")
+            if he.code in (401, 403):
+                _VERIFIED_GROQ_KEYS.pop(key, None)
+                mark_ai_key_bad("groq", key, ttl_sec=1800.0, reason=f"http_{he.code}")
             continue
         except Exception as ex:
             print(f"Groq Whisper note: {ex}")
@@ -438,28 +536,55 @@ def extract_embedded_or_sidecar_subtitles(media_path: str) -> Optional[List[Dict
     return None
 
 
+def _ensure_hf_runtime_env() -> None:
+    """Ensure HuggingFace downloads on client PCs have valid SSL roots and a writable cache dir."""
+    try:
+        import certifi
+        ca_path = certifi.where()
+        if ca_path and os.path.exists(ca_path):
+            cur_ssl = os.environ.get("SSL_CERT_FILE", "").strip()
+            if not cur_ssl or not os.path.exists(cur_ssl):
+                os.environ["SSL_CERT_FILE"] = ca_path
+            cur_req = os.environ.get("REQUESTS_CA_BUNDLE", "").strip()
+            if not cur_req or not os.path.exists(cur_req):
+                os.environ["REQUESTS_CA_BUNDLE"] = ca_path
+    except Exception:
+        pass
+
+    try:
+        default_hf = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+        hub_dir = default_hf / "hub"
+        hub_dir.mkdir(parents=True, exist_ok=True)
+        probe = hub_dir / ".sn_wtest"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+    except Exception:
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        fallback_hf = Path(local_app) / "SN_TOOL" / "hf_cache" if local_app else (Path.home() / ".sn_hf_cache")
+        try:
+            (fallback_hf / "hub").mkdir(parents=True, exist_ok=True)
+            os.environ["HF_HOME"] = str(fallback_hf)
+            os.environ["HF_HUB_CACHE"] = str(fallback_hf / "hub")
+        except Exception:
+            pass
+
+
 def get_local_whisper_model_path(model_size: str = "base") -> Optional[str]:
-    """Find bundled local offline Whisper model directory across dev, frozen PyInstaller, and _internal."""
+    """Find bundled local offline Whisper model directory strictly matching requested model_size."""
+    target_dir = f"whisper-{model_size}"
     candidates = []
     base = Path(__file__).resolve().parent
-    candidates.append(base / "models" / f"whisper-{model_size}")
-    candidates.append(base / "models" / "whisper-base")
-    candidates.append(base.parent / "models" / f"whisper-{model_size}")
-    candidates.append(base.parent / "models" / "whisper-base")
-    candidates.append(Path.cwd() / "models" / f"whisper-{model_size}")
-    candidates.append(Path.cwd() / "models" / "whisper-base")
+    candidates.append(base / "models" / target_dir)
+    candidates.append(base.parent / "models" / target_dir)
+    candidates.append(Path.cwd() / "models" / target_dir)
 
-    import sys
     if getattr(sys, 'frozen', False):
         app_dir = Path(os.path.dirname(sys.executable))
-        candidates.append(app_dir / "models" / f"whisper-{model_size}")
-        candidates.append(app_dir / "models" / "whisper-base")
-        candidates.append(app_dir / "_internal" / "models" / f"whisper-{model_size}")
-        candidates.append(app_dir / "_internal" / "models" / "whisper-base")
+        candidates.append(app_dir / "models" / target_dir)
+        candidates.append(app_dir / "_internal" / "models" / target_dir)
         if hasattr(sys, '_MEIPASS'):
             meipass = Path(sys._MEIPASS)
-            candidates.append(meipass / "models" / f"whisper-{model_size}")
-            candidates.append(meipass / "models" / "whisper-base")
+            candidates.append(meipass / "models" / target_dir)
 
     for c in candidates:
         if c.exists() and (c / "model.bin").exists():
@@ -467,47 +592,150 @@ def get_local_whisper_model_path(model_size: str = "base") -> Optional[str]:
     return None
 
 
-class SpeechToTextEngine:
-    def __init__(self, model_size: str = "base"):
-        self.model_size = model_size
-        self._model = None
+def _is_whisper_model_cached_locally(model_size: str) -> bool:
+    """Return True if requested Whisper CTranslate2 model is already cached on disk (0MB download)."""
+    if not model_size or model_size == "auto":
+        return False
+    norm = "large-v3" if model_size == "large" else model_size
+    if get_local_whisper_model_path(norm):
+        return True
+    try:
+        from faster_whisper.utils import download_model
+        cached_dir = download_model(norm, local_files_only=True)
+        return bool(cached_dir and (Path(cached_dir) / "model.bin").exists())
+    except Exception:
+        return False
 
-    def _get_model(self):
-        if self._model is None and FASTER_WHISPER_AVAILABLE:
-            device = "cpu"
-            compute_type = "int8"
-            threads = min(4, os.cpu_count() or 2)
+
+def get_configured_whisper_model(default: str = "auto") -> str:
+    """Read latest whisper_model setting from story_config.json without requiring an app restart."""
+    valid_models = ("auto", "tiny", "base", "small", "medium", "large", "large-v3")
+    cfg_candidates = [Path("data/story_config.json"), Path(__file__).resolve().parent / "data" / "story_config.json"]
+    if getattr(sys, "frozen", False):
+        cfg_candidates.insert(0, Path(os.path.dirname(sys.executable)) / "data" / "story_config.json")
+    for cfg_p in cfg_candidates:
+        if cfg_p.exists():
             try:
-                import ctranslate2
-                if "cuda" in ctranslate2.get_supported_compute_types("cuda"):
-                    device = "cuda"
-                    compute_type = "float16"
-                    threads = min(8, os.cpu_count() or 4)
+                val = str(json.loads(cfg_p.read_text(encoding="utf-8")).get("whisper_model", default)).strip().lower()
+                if val in valid_models:
+                    return val
             except Exception:
                 pass
+    return default if default in valid_models else "auto"
 
-            target_model = self.model_size
-            # On CPU, prevent medium or large from freezing Windows! Default to base
-            if device == "cpu" and target_model in ("medium", "large", "large-v3"):
-                target_model = "base"
 
-            local_path = get_local_whisper_model_path(self.model_size)
-            model_to_load = local_path or target_model
+class SpeechToTextEngine:
+    def __init__(self, model_size: str = "auto"):
+        self.model_size = model_size
+        self._model = None
+        self._loaded_model_key: Optional[Tuple[str, str]] = None
 
-            try:
-                from faster_whisper import WhisperModel
-                self._model = WhisperModel(model_to_load, device=device, compute_type=compute_type, cpu_threads=threads)
-            except Exception as e:
-                print(f"Faster-whisper model load note ({model_to_load}): {e}")
-                fallback_local = get_local_whisper_model_path("base")
+    def set_model_size(self, model_size: str) -> None:
+        if model_size and model_size != self.model_size:
+            self.model_size = model_size
+            self._model = None
+            self._loaded_model_key = None
+
+    def _resolve_effective_whisper_model(self, device: str, total_ram: float, duration_sec: float) -> str:
+        """
+        Choose an optimal Whisper model for client PCs:
+        - CUDA GPU: uses 'medium' (or requested model)
+        - CPU with 'auto' or uncached heavy models ('medium'/'large-v3'): uses pre-cached model if present,
+          otherwise falls back to 'base' (~141MB) so clean client PCs never stall on ~1.5-3GB downloads.
+        """
+        req = (self.model_size or "auto").strip().lower()
+        norm = "large-v3" if req == "large" else req
+
+        if norm == "auto":
+            if device == "cuda":
+                return "medium" if total_ram > 6.0 else "small"
+            if total_ram <= 3.5:
+                return "tiny"
+            if total_ram <= 6.0 or duration_sec > 1500.0:
+                return "base"
+            if _is_whisper_model_cached_locally("medium"):
+                return "medium"
+            if _is_whisper_model_cached_locally("small"):
+                return "small"
+            return "base"
+
+        if device == "cuda":
+            return norm
+
+        # CPU safeguards for client hardware
+        if total_ram <= 3.5:
+            return "tiny"
+        if total_ram <= 6.0 and norm in ("small", "medium", "large-v3"):
+            return "base"
+        if duration_sec > 1500.0 and norm in ("medium", "large-v3"):
+            return "base"
+        if norm in ("medium", "large-v3") and not _is_whisper_model_cached_locally(norm):
+            for cached_opt in ("medium", "small", "base"):
+                if _is_whisper_model_cached_locally(cached_opt):
+                    print(f"[STT Client] Requested '{norm}' (~1.5GB+) not cached on CPU; using cached '{cached_opt}'.")
+                    return cached_opt
+            print(f"[STT Client] Requested '{norm}' (~1.5GB+) not cached on CPU PC; selecting fast 'base' (~141MB) instead.")
+            return "base"
+        return norm
+
+    def _load_whisper_model(self, model_size: str, device: str, compute_type: str, threads: int, progress_callback=None):
+        _ensure_hf_runtime_env()
+        from faster_whisper import WhisperModel
+        local_path = get_local_whisper_model_path(model_size)
+        model_to_load = local_path or model_size
+        if not local_path and not _is_whisper_model_cached_locally(model_size):
+            print(f"[STT Client] First-run Whisper '{model_size}' download starting...")
+            if progress_callback:
                 try:
-                    self._model = WhisperModel(fallback_local or "base", device="cpu", compute_type="int8", cpu_threads=threads)
+                    progress_callback(
+                        46,
+                        f"៣/៧ កំពុងទាញយក Model Whisper ({model_size}) លើកដំបូង...",
+                        f"Downloading Whisper {model_size} model (first run)..."
+                    )
                 except Exception:
-                    try:
-                        self._model = WhisperModel("tiny", device="cpu", compute_type="int8", cpu_threads=threads)
-                    except Exception as e2:
-                        print(f"Faster-whisper fallback failed: {e2}")
-                        self._model = None
+                    pass
+        try:
+            return WhisperModel(model_to_load, device=device, compute_type=compute_type, cpu_threads=threads)
+        except Exception as e:
+            print(f"Faster-whisper model load note ({model_to_load}): {e}")
+            fallback_local = get_local_whisper_model_path("base")
+            try:
+                return WhisperModel(fallback_local or "base", device="cpu", compute_type="int8", cpu_threads=threads)
+            except Exception:
+                try:
+                    return WhisperModel("tiny", device="cpu", compute_type="int8", cpu_threads=threads)
+                except Exception as e2:
+                    print(f"Faster-whisper fallback failed: {e2}")
+                    return None
+
+    def _get_model(self, duration_sec: float = 0.0, progress_callback=None):
+        if not FASTER_WHISPER_AVAILABLE:
+            return None
+
+        device = "cpu"
+        compute_type = "int8"
+        threads = min(8, os.cpu_count() or 4)
+        try:
+            import ctranslate2
+            import ctypes
+            if "cuda" in ctranslate2.get_supported_compute_types("cuda"):
+                # Verify cublas64_12.dll actually loads before committing to CUDA
+                ctypes.WinDLL("cublas64_12.dll")
+                device = "cuda"
+                compute_type = "float16"
+        except Exception:
+            device = "cpu"
+            compute_type = "int8"
+
+        total_ram = get_system_ram_gb()
+        target_model = self._resolve_effective_whisper_model(device, total_ram, duration_sec)
+        desired_key = (target_model, device)
+
+        if self._model is None or self._loaded_model_key != desired_key:
+            self._device = device
+            self._model = self._load_whisper_model(target_model, device, compute_type, threads, progress_callback=progress_callback)
+            if self._model is not None:
+                self._loaded_model_key = desired_key
         return self._model
 
     def transcribe_audio(
@@ -535,7 +763,7 @@ class SpeechToTextEngine:
 
         if not raw_segments and NISAY_AVAILABLE:
             nisay_k = get_nisay_api_key()
-            if nisay_k and nisay_k != "nisay-YOUR_API_KEY":
+            if nisay_k and nisay_k != "nisay-YOUR_API_KEY" and not is_nisay_circuit_open(nisay_k):
                 print("[SN CLOUD SPEECH] Active engine initialized. Routing to SN AI Speech Pipeline...")
                 if progress_callback:
                     progress_callback(46, "Using SN Tool Speech Engine...", "Using SN Tool Speech Engine...")
@@ -549,8 +777,7 @@ class SpeechToTextEngine:
 
         if not raw_segments:
             # High-Speed Zero-Freeze Optimization:
-            # If system has no dedicated NVIDIA CUDA GPU, prioritize Groq Cloud Whisper
-            # to transcribe in 2-3 seconds, avoid 100% CPU lockup, and prevent OOM process termination!
+            # If system has no dedicated NVIDIA CUDA GPU, try Groq Cloud Whisper ONLY when active keys exist
             total_ram = get_system_ram_gb()
             has_cuda = False
             try:
@@ -559,33 +786,34 @@ class SpeechToTextEngine:
             except Exception:
                 pass
 
-            if not has_cuda or total_ram <= 6.0:
-                print(f"[TURBO WHISPER] CPU mode detected (RAM: {total_ram}GB). Routing to Groq Cloud Whisper (0% CPU / 0MB RAM / 3-sec transcribe)...")
-                if progress_callback:
-                    progress_callback(46, "៣/៧ AI Turbo៖ កំពុងប្រើប្រាស់ Cloud AI Whisper (លឿនបំផុត មិនស៊ី CPU)...", "Using Ultra-Fast Cloud Whisper...")
+            if (not has_cuda or total_ram <= 6.0) and get_all_groq_keys():
+                print(f"[TURBO WHISPER] CPU mode detected (RAM: {total_ram}GB). Checking Groq Cloud Whisper...")
                 try:
                     cloud_segs = transcribe_with_groq_whisper(audio_path, source_lang=source_lang)
                     if cloud_segs:
                         raw_segments = cloud_segs
-                        print(f"[OK] Groq Cloud Whisper transcribed {len(raw_segments)} segments in 3 seconds!")
+                        print(f"[OK] Groq Cloud Whisper transcribed {len(raw_segments)} segments!")
                 except Exception as e:
                     print(f"Cloud Whisper note: {e}")
 
         # Cloud-First with Robust Local Fallback:
-        # If Cloud STT is temporarily unavailable or key is expired, fall back to local Faster-Whisper
-        # to ensure speech recognition NEVER crashes!
         if not raw_segments:
-            print("[STT Fallback] Cloud STT unavailable or key expired. Falling back to local Faster-Whisper...")
+            print("[STT] Engaging local Faster-Whisper engine...")
             if progress_callback:
-                progress_callback(46, "៣/៧ AI STT៖ កំពុងប្រើប្រាស់ Local Whisper...", "Using Local Whisper Fallback...")
+                progress_callback(46, "៣/៧ AI STT៖ កំពុងប្រើប្រាស់ Local Whisper...", "Using Local Whisper...")
 
         if not raw_segments:
+            audio_dur = 0.0
+            try:
+                from audio_processor import get_media_duration
+                audio_dur = get_media_duration(audio_path)
+            except Exception:
+                pass
             model = None
             try:
-                model = self._get_model()
+                model = self._get_model(duration_sec=audio_dur, progress_callback=progress_callback)
             except Exception as me:
                 print(f"Local Faster-Whisper model load note: {me}")
-
 
             if model:
                 try:
@@ -597,28 +825,43 @@ class SpeechToTextEngine:
                     if lang_code == "zh":
                         initial_prompt = "以下是影视剧对话，台词清晰，标点符号完整。"
 
-                    segments_gen, info = model.transcribe(
-                        audio_path,
-                        language=lang_code,
-                        initial_prompt=initial_prompt,
-                        beam_size=min(beam_size, 2),
-                        best_of=1,
-                        condition_on_previous_text=False,
-                        compression_ratio_threshold=2.4,
-                        no_speech_threshold=0.88,
-                        word_timestamps=True,
-                        vad_filter=True,
-                        vad_parameters=dict(
-                            threshold=0.25,
-                            min_speech_duration_ms=60,
-                            max_speech_duration_s=8.0,
-                            min_silence_duration_ms=250,
-                            speech_pad_ms=120
+                    def _run_whisper_pass(m_inst):
+                        return m_inst.transcribe(
+                            audio_path,
+                            language=lang_code,
+                            initial_prompt=initial_prompt,
+                            beam_size=max(2, min(beam_size, 5)) if beam_size > 1 else 2,
+                            best_of=1,
+                            condition_on_previous_text=False,
+                            compression_ratio_threshold=2.4,
+                            no_speech_threshold=0.75,
+                            word_timestamps=True,
+                            vad_filter=True,
+                            vad_parameters=dict(
+                                threshold=0.22,
+                                min_speech_duration_ms=60,
+                                max_speech_duration_s=8.0,
+                                min_silence_duration_ms=250,
+                                speech_pad_ms=120
+                            )
                         )
-                    )
+
+                    try:
+                        segments_gen, info = _run_whisper_pass(model)
+                        segments_list = list(segments_gen)
+                    except Exception as cuda_err:
+                        if getattr(self, "_device", "cpu") == "cuda":
+                            print(f"CUDA transcription fallback to CPU int8: {cuda_err}")
+                            self._device = "cpu"
+                            cpu_sz = "base" if audio_dur > 1500.0 else (self.model_size if self.model_size in ("tiny", "base", "small", "medium") else "base")
+                            self._model = self._load_whisper_model(cpu_sz, "cpu", "int8", min(8, os.cpu_count() or 4))
+                            segments_gen, info = _run_whisper_pass(self._model)
+                            segments_list = list(segments_gen)
+                        else:
+                            raise
 
                     tot_dur = getattr(info, "duration", 0) or 1.0
-                    for segment in segments_gen:
+                    for segment in segments_list:
                         text = segment.text.strip()
                         if not text:
                             continue
@@ -718,8 +961,8 @@ class SpeechToTextEngine:
                 except Exception as fe:
                     print(f"Local Faster-Whisper transcribe note: {fe}. Will attempt Groq Cloud Whisper.")
 
-        # Resilient AI Fallback: If local transcription yielded 0 segments, engage Groq Cloud Whisper
-        if not raw_segments:
+        # Resilient AI Fallback: If local transcription yielded 0 segments, engage Groq Cloud Whisper (only if healthy keys exist)
+        if not raw_segments and get_all_groq_keys():
             print("Notice: Local STT yielded 0 segments. Engaging Groq Cloud Whisper AI engine...")
             if progress_callback:
                 progress_callback(48, "៣/៧ កំពុងប្រើប្រាស់ Cloud AI Whisper (Groq) ដើម្បីស្តាប់ការសន្ទនា...", "Using Groq Cloud Whisper...")

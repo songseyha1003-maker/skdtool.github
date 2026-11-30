@@ -1,12 +1,12 @@
 {
-  "version": "2.0.7",
+  "version": "2.0.8",
   "app_name": "SN TOOL",
-  "release_date": "2026-11-26",
-  "title": "SN TOOL - Official Release v2.0.7 (1080p Muxed Video Fix & Upgraded OTA Engine)",
-  "subtitle": "Upgraded 1080p Drama Downloader & 1080p+ HLS Preview, automatic scratch disk cleaner, and hardened SHA-256 OTA updater.",
-  "release_notes": "• 🎬 1080p Muxed Video+Audio Guarantee: Eliminates audio-only YouTube HLS downloads (itag=233) and renders crisp 1080p+ HLS video+audio in the in-app Preview player.\n• 🛡️ FFmpeg Video-Stream Verification: Verifies every episode and full drama file actually contains a valid video stream before marking Completed 100%.\n• 🧹 Automatic Disk Cleanup (disk_cleaner.py): Automatically removes temporary WAV/voice scratch files after dubbing so Drive D/C never fills up.\n• 🚀 Upgraded In-App OTA Updater: Fixed /api/update/ping restart sync (eliminating 96% stall), added SHA-256 archive verification & Zip-Slip protection.\n• 🔑 Full User Credential Preservation: Preserves both license.key and user AI provider API keys automatically during upgrades.",
+  "release_date": "2026-11-30",
+  "title": "SN TOOL - Official Release v2.0.8 (Khmer Neural Voice, Smarter Translation & Streamlined Downloader)",
+  "subtitle": "Authentic Edge-TTS Piseth & Sreymom voice fix, upgraded Khmer drama translation & pronoun engine, deadlock-free audio mixer, and cleaner Downloader UI.",
+  "release_notes": "• 🎙️ Authentic Piseth & Sreymom Voices: Fixed Edge-TTS Khmer punctuation & zero-width handling so drama lines synthesize natively with crystal-clear neural speech.\n• 🧠 Smarter Khmer Translation & Recap: Eliminated punctuation/doubling glitches, added natural CEO/spouse/casual pronoun adaptation, and improved Google/AI failover speed.\n• 🚀 Whisper Auto STT & Aspect Ratio Toolbar: Added hardware-tuned Whisper Auto selection plus quick Original / 16:9 / 9:16 output ratio switching.\n• 🎬 Streamlined Drama Downloader: Cleaner header bar with automatic background 2026 VOD sync, SSL fallback, season guards, and safe folder cleanup.\n• 🛡️ Deadlock-Free Audio Mixer & Hardened OTA: Pipe-safe FFmpeg streaming audio mixer plus full Gemini, Nisay, and Groq API key preservation during upgrades.",
   "download_url": "https://raw.githubusercontent.com/songseyha1003-maker/skdtool.github/main/SN_TOOL_UPDATE.zip",
   "channel": "stable",
-  "sha256": "45479d19a354da13c14b41e37fb3acb6a38cd1cafc4f0fc87aae3c0d46f46927",
-  "size_bytes": 46353523
+  "sha256": "3b6958865649c484a98894f0b40c2479d4bf643560dc9190aeab59a3be8b662e",
+  "size_bytes": 46432413
 }

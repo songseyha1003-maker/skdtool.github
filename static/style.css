@@ -2003,8 +2003,63 @@ textarea {
 .staged-frame-toolbar {
     display: flex;
     align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
     width: 100%;
+}
+
+.staged-aspect-toolbar-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 9px;
+    padding: 4px 10px;
+}
+
+.staged-source-ratio-badge {
+    font-size: 0.70rem;
+    font-weight: 700;
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 6px;
+    padding: 2px 7px;
+    white-space: nowrap;
+}
+
+.staged-aspect-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #cbd5e1;
+    white-space: nowrap;
+}
+
+.staged-aspect-label i {
+    color: #facc15;
+}
+
+.staged-aspect-select {
+    background: rgba(2, 6, 23, 0.85);
+    color: #fde047;
+    border: 1px solid rgba(250, 204, 21, 0.38);
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 0.76rem;
+    font-weight: 700;
+    outline: none;
+    cursor: pointer;
+}
+
+.staged-aspect-select:hover,
+.staged-aspect-select:focus {
+    border-color: #facc15;
 }
 
 .staged-frame-overlay-btn {
@@ -7084,6 +7139,27 @@ select, option, optgroup {
     padding: 1px 5px;
     border-radius: 4px;
     text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.lb-playable {
+    position: absolute;
+    bottom: 4px;
+    right: 4px;
+    z-index: 2;
+    font-size: 9px;
+    font-weight: 700;
+    color: #ecfdf5;
+    background: rgba(5, 150, 105, 0.92);
+    border: 1px solid rgba(52, 211, 153, 0.5);
+    padding: 1px 5px;
+    border-radius: 4px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.lb-playable.app-only {
+    color: #cbd5e1;
+    background: rgba(30, 41, 59, 0.88);
+    border-color: rgba(148, 163, 184, 0.3);
 }
 
 .dl-card-details-box {

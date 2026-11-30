@@ -16,7 +16,7 @@ import urllib.error
 from pathlib import Path
 from typing import Dict, Any, Tuple
 
-CURRENT_VERSION = "2.0.7"
+CURRENT_VERSION = "2.0.8"
 APP_NAME = "SN TOOL"
 DEFAULT_UPDATE_ZIP_URL = "https://raw.githubusercontent.com/songseyha1003-maker/skdtool.github/main/SN_TOOL_UPDATE.zip"
 DEFAULT_VERSION_JSON_URL = "https://raw.githubusercontent.com/songseyha1003-maker/skdtool.github/main/version.json"
@@ -301,7 +301,7 @@ def apply_zip_download_update(download_url: str, app_dir: Path, expected_sha256:
         local_pkg = app_dir / "SN_TOOL_UPDATE.zip"
         tot_mb = 44.2
 
-        # If Cloud CDN still hosts an older release than local version, check verified local v2.0.7 package first
+        # If Cloud CDN still hosts an older release than local version, check verified local v2.0.8 package first
         if not is_exe and sha_arg and local_pkg.exists():
             try:
                 chk_meta = check_for_updates()
@@ -479,14 +479,22 @@ $savedUserAiKeys = $null
 if (Test-Path $aiCfgPath) {{
     try {{
         $oldAi = Get-Content -Path $aiCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($oldAi.gemini_api_key -or ($oldAi.keys -and $oldAi.keys.Count -gt 0) -or $oldAi.keys_raw) {{
-            $savedUserAiKeys = @{{
-                gemini_api_key = $oldAi.gemini_api_key
-                keys = $oldAi.keys
-                keys_raw = $oldAi.keys_raw
-                nisay_api_key = $oldAi.nisay_api_key
+        $tmpAiBackup = @{{}}
+        foreach ($prop in $oldAi.PSObject.Properties) {{
+            $pname = [string]$prop.Name
+            $pval = $prop.Value
+            $isKeyField = ($pname -match '^(gemini_api_key|keys|keys_raw|nisay_api_key|groq_api_key|groq_keys)$') -or ($pname -match '_(api_key|keys|secret|token)$')
+            $hasValue = ($null -ne $pval) -and (
+                ($pval -is [System.Array] -and $pval.Count -gt 0) -or
+                (-not ($pval -is [System.Array]) -and [string]::IsNullOrWhiteSpace([string]$pval) -eq $false)
+            )
+            if ($isKeyField -and $hasValue) {{
+                $tmpAiBackup[$pname] = $pval
             }}
-            Log-Update "Backed up user AI provider keys."
+        }}
+        if ($tmpAiBackup.Count -gt 0) {{
+            $savedUserAiKeys = $tmpAiBackup
+            Log-Update "Backed up user AI provider keys ($($savedUserAiKeys.Count) fields)."
         }}
     }} catch {{}}
 }}
@@ -567,10 +575,17 @@ if ($licBackup -ne $null) {{
 if ($savedUserAiKeys -ne $null -and (Test-Path $aiCfgPath)) {{
     try {{
         $newAi = Get-Content -Path $aiCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ((-not $newAi.gemini_api_key) -and $savedUserAiKeys.gemini_api_key) {{ $newAi | Add-Member -NotePropertyName 'gemini_api_key' -NotePropertyValue $savedUserAiKeys.gemini_api_key -Force }}
-        if ((-not $newAi.keys -or $newAi.keys.Count -eq 0) -and $savedUserAiKeys.keys) {{ $newAi | Add-Member -NotePropertyName 'keys' -NotePropertyValue $savedUserAiKeys.keys -Force }}
-        if ((-not $newAi.keys_raw) -and $savedUserAiKeys.keys_raw) {{ $newAi | Add-Member -NotePropertyName 'keys_raw' -NotePropertyValue $savedUserAiKeys.keys_raw -Force }}
-        if ((-not $newAi.nisay_api_key) -and $savedUserAiKeys.nisay_api_key) {{ $newAi | Add-Member -NotePropertyName 'nisay_api_key' -NotePropertyValue $savedUserAiKeys.nisay_api_key -Force }}
+        foreach ($kv in $savedUserAiKeys.GetEnumerator()) {{
+            $curVal = $null
+            if ($newAi.PSObject.Properties[$kv.Key]) {{ $curVal = $newAi.PSObject.Properties[$kv.Key].Value }}
+            $curEmpty = ($null -eq $curVal) -or (
+                ($curVal -is [System.Array] -and $curVal.Count -eq 0) -or
+                (-not ($curVal -is [System.Array]) -and [string]::IsNullOrWhiteSpace([string]$curVal))
+            )
+            if ($curEmpty) {{
+                $newAi | Add-Member -NotePropertyName $kv.Key -NotePropertyValue $kv.Value -Force
+            }}
+        }}
         [System.IO.File]::WriteAllText($aiCfgPath, ($newAi | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
         Log-Update "Preserved user AI provider keys."
     }} catch {{

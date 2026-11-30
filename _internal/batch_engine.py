@@ -219,7 +219,15 @@ def resolve_drama_export_directories(in_path: str, drama_title: str, custom_expo
 class BatchDubbingManager:
     def __init__(self):
         self.pm = ProjectManager()
-        self.stt = SpeechToTextEngine(model_size="base")
+        cfg_model = "auto"
+        try:
+            cfg_p = Path("data/story_config.json")
+            if cfg_p.exists():
+                cfg_model = json.loads(cfg_p.read_text(encoding="utf-8")).get("whisper_model", "auto")
+        except Exception:
+            pass
+        valid_models = ("auto", "tiny", "base", "small", "medium", "large", "large-v3")
+        self.stt = SpeechToTextEngine(model_size=cfg_model if cfg_model in valid_models else "auto")
         self.translator = DramaTranslator()
         self.queue: List[Dict[str, Any]] = []
         self.is_processing = False
@@ -230,7 +238,7 @@ class BatchDubbingManager:
         file_paths: List[str],
         voice_mode: str = "piseth",  # 'piseth', 'sreymom', 'auto_multi'
         drama_mode: str = "drama_dubbing",  # 'drama_dubbing' or 'movie_recap'
-        aspect_ratio: str = "16:9",
+        aspect_ratio: str = "original",
         burn_subtitles: bool = False,
         separate_bgm: bool = True,
         overlay_config: Optional[Dict[str, Any]] = None,
@@ -374,8 +382,13 @@ class BatchDubbingManager:
             except Exception as e:
                 print(f"Vocal separation fallback: {e}")
 
-        # 3. Speech-to-Text (Auto Transcribe with Subtitle Extraction check)
-        item["step"] = "3/5 AI transcribing speech (Faster-Whisper)..."
+        # 3. Speech-to-Text (Sync latest whisper_model setting before each video)
+        try:
+            from stt_engine import get_configured_whisper_model
+            self.stt.set_model_size(get_configured_whisper_model(self.stt.model_size or "auto"))
+        except Exception:
+            pass
+        item["step"] = "3/5 AI transcribing speech (Whisper)..."
         item["progress"] = 45
         dialogues = self.stt.transcribe_audio(str(raw_audio), source_lang="auto", video_path=in_path)
         if not dialogues:
@@ -453,15 +466,15 @@ class BatchDubbingManager:
             progress_callback=on_batch_tts
         )
 
-        # Verify and recover any synthesized voices to ensure 100% audible speech
-        from tts_engine import is_valid_audible_audio, synthesize_via_google_khmer_api
+        # Verify and recover any synthesized voices using authentic Edge-TTS first
+        from tts_engine import is_valid_audible_audio, recover_khmer_speech_sync
         for idx, d in enumerate(synthesized_items):
             af = d.get("audio_file")
             if not is_valid_audible_audio(af):
                 txt = (d.get("text_km") or d.get("text", "")).strip()
                 v = d.get("voice") or v_override or "piseth"
                 fix_out = voices_dir / f"line_recovered_{idx:04d}_{os.urandom(3).hex()}.mp3"
-                new_af = synthesize_via_google_khmer_api(txt, v, str(fix_out))
+                new_af = recover_khmer_speech_sync(txt, v, str(fix_out))
                 if new_af and is_valid_audible_audio(new_af):
                     d["audio_file"] = new_af
 
@@ -505,7 +518,7 @@ class BatchDubbingManager:
             output_video_path=str(final_video_path),
             dialogues=synthesized_items,
             burn_subtitles=item.get("burn_subtitles", False),
-            aspect_ratio=item.get("aspect_ratio", "16:9"),
+            aspect_ratio=item.get("aspect_ratio", "original"),
             overlay_config=item.get("overlay_config"),
             temp_dir=str(item_dir / "temp")
         )

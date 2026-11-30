@@ -373,6 +373,37 @@ def clean_stray_download_artifacts(dest_dir: Path):
         pass
 
 
+def _is_unsafe_library_root(dest_dir: Path) -> bool:
+    """Guard against flattening multi-drama library roots like D:/SN_Dramas."""
+    try:
+        resolved = dest_dir.resolve()
+    except Exception:
+        resolved = dest_dir
+    if resolved == resolved.parent:
+        return True
+    if resolved.name.lower() in {"sn_dramas", "dramas", "downloads", "videos", "desktop", "documents"}:
+        return True
+    # Also refuse if 2+ child subdirectories look like separate series folders with videos
+    series_subdirs = 0
+    try:
+        for sub in resolved.iterdir():
+            if not sub.is_dir():
+                continue
+            if any(x in sub.name.lower() for x in (".tmp", "tmp", "temp", "frag")):
+                continue
+            has_video = any(
+                f.is_file() and f.suffix.lower() in {".mp4", ".mkv", ".ts"}
+                for f in sub.iterdir()
+            )
+            if has_video:
+                series_subdirs += 1
+                if series_subdirs >= 2:
+                    return True
+    except Exception:
+        return True
+    return False
+
+
 def standardize_folder(dest_dir: Path):
     """
     Ensure all downloaded episode files in dest_dir are standardized as EP_XX.mp4,
@@ -382,7 +413,7 @@ def standardize_folder(dest_dir: Path):
     if not dest_dir:
         return
     dest_dir = Path(dest_dir)
-    if not dest_dir.exists():
+    if not dest_dir.exists() or _is_unsafe_library_root(dest_dir):
         return
 
     # Run aggressive temp/fragment cleanup first

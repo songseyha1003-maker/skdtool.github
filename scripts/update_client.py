@@ -68,7 +68,7 @@ def fetch_latest_manifest() -> Tuple[str, str, str]:
                         return ver, dl_url, sha
         except Exception:
             continue
-    return "2.0.7", OFFICIAL_UPDATE_ZIP_URL, ""
+    return "2.0.8", OFFICIAL_UPDATE_ZIP_URL, ""
 
 
 def _sha256_file(path: Path) -> str:
@@ -138,12 +138,16 @@ def main():
         if ai_cfg_path.exists():
             try:
                 old_ai = json.loads(ai_cfg_path.read_text(encoding="utf-8"))
-                if old_ai.get("gemini_api_key") or old_ai.get("keys") or old_ai.get("keys_raw"):
-                    ai_backups[td] = {
-                        k: old_ai[k]
-                        for k in ("gemini_api_key", "keys", "keys_raw", "nisay_api_key")
-                        if old_ai.get(k)
-                    }
+                saved_keys = {
+                    k: v
+                    for k, v in old_ai.items()
+                    if v and (
+                        str(k).lower() in ("gemini_api_key", "keys", "keys_raw", "nisay_api_key", "groq_api_key", "groq_keys")
+                        or str(k).lower().endswith(("_api_key", "_keys"))
+                    )
+                }
+                if saved_keys:
+                    ai_backups[td] = saved_keys
             except Exception:
                 pass
 

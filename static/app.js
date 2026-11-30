@@ -31,6 +31,7 @@ let dlIsLoadingMore = false;
 let dlHasMore = true;
 let dlInfiniteScrollAttached = false;
 let dlIsRandomMode = false;
+let dlPlayableOnly = true;
 let currentHwid = "";
 
 // ============================================================================
@@ -323,6 +324,7 @@ async function initApp() {
     loadDownloaderPlatforms();
     loadDownloaderCategories();
     loadDramaCatalog("hongguo");
+    setTimeout(() => { autoSyncLiveShortDramas({ reloadCatalog: false, silent: true }); }, 1500);
     initStudioWorkspace();
     initSaveLocationPaths();
     setupDragAndDropSupport();
@@ -2177,6 +2179,13 @@ function adaptMonitorScreenToVideo() {
     const w = mainVideo.videoWidth;
     const h = mainVideo.videoHeight;
     if (w && h && w > 0 && h > 0) {
+        const srcBadge = document.getElementById('staged-source-ratio-badge');
+        if (srcBadge) {
+            const orient = (w >= h) ? '16:9' : '9:16';
+            srcBadge.textContent = `Source: ${orient} (${w}×${h})`;
+            srcBadge.style.display = 'inline-flex';
+        }
+        const activeAr = (currentStoryConfig && currentStoryConfig.aspect_ratio) ? currentStoryConfig.aspect_ratio : 'original';
         if (window.videoFitMode === 'fill') {
             if (screenArea.style.aspectRatio !== 'auto') screenArea.style.aspectRatio = 'auto';
             if (screenArea.style.flex !== '1') screenArea.style.flex = '1';
@@ -2186,8 +2195,10 @@ function adaptMonitorScreenToVideo() {
             if (screenArea.style.maxWidth !== '100%') screenArea.style.maxWidth = '100%';
             if (mainVideo.style.objectFit !== 'cover') mainVideo.style.objectFit = 'cover';
         } else {
-            // FIT Mode: STRICT GUARANTEE - Video is NEVER cut off in any screen size!
-            const targetRatio = `${w} / ${h}`;
+            // FIT Mode: Match chosen output ratio (original preserves w/h; 9:16 or 16:9 previews exact export frame)
+            let targetRatio = `${w} / ${h}`;
+            if (activeAr === '9:16' && w >= h) targetRatio = '9 / 16';
+            else if (activeAr === '16:9' && w < h) targetRatio = '16 / 9';
             if (screenArea.style.aspectRatio !== targetRatio) screenArea.style.aspectRatio = targetRatio;
             if (screenArea.style.flex !== '0 1 auto') screenArea.style.flex = '0 1 auto';
             if (screenArea.style.maxHeight !== 'calc(100% - 10px)') screenArea.style.maxHeight = 'calc(100% - 10px)';
@@ -2227,7 +2238,8 @@ function applyVideoFitMode() {
 }
 
 function toggleGuidesMenu() {
-    showToast("Aspect Guides: 9:16 Vertical / Safe Margins Active");
+    const ar = (currentStoryConfig && currentStoryConfig.aspect_ratio) ? currentStoryConfig.aspect_ratio : 'original';
+    showToast(`Output Aspect Ratio: ${ar === 'original' ? 'Original (Auto 16:9 / 9:16)' : ar}`);
 }
 
 function toggleFullscreen() {
@@ -4000,19 +4012,24 @@ function showSavedFavoritesModal() {
     }).catch(() => {});
 }
 
-function refreshDramaCatalog() {
+async function refreshDramaCatalog() {
     dlIsRandomMode = true;
     const btn = document.getElementById('btn-dl-refresh-catalog');
     if (btn) {
+        btn.disabled = true;
         btn.innerHTML = '<i class="fa-solid fa-arrows-rotate fa-spin"></i> Refresh';
     }
-    loadDramaCatalog(dlSelectedPlatform, dlSearchQuery, dlSelectedCategory, false, true).then(() => {
+    try {
+        // Trigger background VOD sync concurrently so Refresh remains instant even on slow networks
+        autoSyncLiveShortDramas({ reloadCatalog: false, silent: true, force: true });
+        await loadDramaCatalog(dlSelectedPlatform, dlSearchQuery, dlSelectedCategory, false, true);
         showToast("Refreshed with fresh dramas!");
-    }).finally(() => {
+    } finally {
         if (btn) {
+            btn.disabled = false;
             btn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i> Refresh';
         }
-    });
+    }
 }
 
 function filterByPlatform(platId, platName, totalCount, platLogo) {
@@ -4149,6 +4166,43 @@ function showSavedFavoritesModal() {
     showToast(`Saved (${list.length}): ${names.substring(0, 80)}...`);
 }
 
+let _vodAutoSyncInFlight = false;
+let _lastVodAutoSyncAt = 0;
+
+async function autoSyncLiveShortDramas({ reloadCatalog = false, silent = true, force = false } = {}) {
+    const now = Date.now();
+    if (_vodAutoSyncInFlight) return null;
+    if (!force && (now - _lastVodAutoSyncAt) < 300000) return null;
+
+    _vodAutoSyncInFlight = true;
+    try {
+        const res = await fetch('/api/downloader/sync-vod', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pages: 2 })
+        });
+        const data = await res.json();
+        _lastVodAutoSyncAt = Date.now();
+        if (data && data.success) {
+            if ((data.synced_items || 0) > 0 || (data.new_catalog_dramas || 0) > 0) {
+                appendDownloaderLog(`[VOD Sync] Updated ${data.synced_items} playable mirrors, added ${data.new_catalog_dramas} new 2026 dramas (${data.total_playable_hongguo} playable Hongguo total).`);
+            }
+            if (!silent) {
+                showToast(`Synced ${data.synced_items} mirrors (+${data.new_catalog_dramas} new dramas)!`);
+            }
+            if (reloadCatalog) {
+                await loadDramaCatalog(dlSelectedPlatform, dlSearchQuery, dlSelectedCategory, false, dlIsRandomMode);
+            }
+        }
+        return data;
+    } catch (e) {
+        if (!silent) showToast("VOD sync failed (network error)");
+        return null;
+    } finally {
+        _vodAutoSyncInFlight = false;
+    }
+}
+
 async function loadDramaCatalog(platformId = "hongguo", query = "", category = "all", append = false, isRefresh = false) {
     const container = document.getElementById('dl-drama-cards-container');
     if (!container) return;
@@ -4173,7 +4227,8 @@ async function loadDramaCatalog(platformId = "hongguo", query = "", category = "
 
     try {
         const sortParam = dlIsRandomMode ? '&sort=random&refresh=1' : '&sort=popular';
-        const res = await fetch(`/api/downloader/catalog?platform=${platformId}&category=${category}&q=${encodeURIComponent(query)}&page=${dlCurrentPage}&limit=50${sortParam}`);
+        const usePlayable = (dlPlayableOnly && !query && (platformId === 'hongguo' || platformId === 'all')) ? 1 : 0;
+        const res = await fetch(`/api/downloader/catalog?platform=${platformId}&category=${category}&q=${encodeURIComponent(query)}&page=${dlCurrentPage}&limit=50${sortParam}&playable_only=${usePlayable}`);
         const data = await res.json();
 
         if (!append) container.innerHTML = '';
@@ -4201,6 +4256,9 @@ async function loadDramaCatalog(platformId = "hongguo", query = "", category = "
                 const isTopRank = rank <= 3;
                 const ratingBadge = drama.rating ? `<span class="lb-score">★ ${escapeHtml(drama.rating)}</span>` : '';
                 const heatBadge = `<span class="lb-eps">${drama.heat ? '🔥 ' + escapeHtml(drama.heat) : (drama.total_episodes ? drama.total_episodes + ' eps' : '')}</span>`;
+                const playableBadge = (drama.platform_id === 'hongguo' || platformId === 'hongguo' || platformId === 'all')
+                    ? `<span class="lb-playable ${drama.is_playable ? '' : 'app-only'}">${drama.is_playable ? '✓ HD' : 'App Only'}</span>`
+                    : '';
 
                 return `
                     <div class="dl-card-item ${isActive ? 'active' : ''}" id="dl-card-${drama.id}"
@@ -4211,6 +4269,7 @@ async function loadDramaCatalog(platformId = "hongguo", query = "", category = "
                             ${ratingBadge}
                             ${posterUrl ? `<img src="${posterUrl}" alt="${escapeHtml(displayTitle)}" loading="lazy" onerror="this.onerror=null; this.style.opacity='0';">` : ''}
                             ${heatBadge}
+                            ${playableBadge}
                         </div>
                         <div class="dl-card-details-box">
                             <div class="dl-card-title-line" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</div>
@@ -4350,7 +4409,17 @@ async function selectDramaCard(dramaId, openQueueMode = false) {
                 if (posterFrame) posterFrame.style.borderStyle = 'dashed';
             }
         }
-        if (badge) badge.textContent = `${(cachedDrama.platform || 'HONGGUO').toUpperCase()} • ${cachedDrama.rating || '9.8'} ★`;
+        if (badge) {
+            const pName = (cachedDrama.platform || 'HONGGUO').toUpperCase();
+            if (cachedDrama.is_playable) {
+                const srcTag = cachedDrama.playable_source ? ` • ${cachedDrama.playable_source}` : '';
+                badge.textContent = `${pName} • ✓ HD MIRROR${srcTag}`;
+            } else if (String(cachedDrama.platform_id || '').toLowerCase() === 'hongguo') {
+                badge.textContent = `${pName} • CHECKING MIRROR...`;
+            } else {
+                badge.textContent = `${pName} • ${cachedDrama.rating || '9.8'} ★`;
+            }
+        }
         if (stats) stats.textContent = `Episodes ${totalEps} • Locked 0 • Selected ${totalEps}`;
         if (desc) desc.textContent = cachedDrama.description || "Hongguo Short Drama Series Manifest.";
 
@@ -4422,7 +4491,17 @@ async function selectDramaCard(dramaId, openQueueMode = false) {
         posterImg.src = data.drama.poster;
         posterImg.style.display = 'block';
     }
-    if (badge) badge.textContent = `${(data.drama.platform || 'HONGGUO').toUpperCase()} • ${data.drama.rating || '9.8'} ★`;
+    if (badge) {
+        const pName = (data.drama.platform || 'HONGGUO').toUpperCase();
+        if (data.drama.is_playable) {
+            const srcTag = data.drama.playable_source ? ` • ${data.drama.playable_source}` : '';
+            badge.textContent = `${pName} • ✓ HD MIRROR${srcTag}`;
+        } else if (String(data.drama.platform_id || '').toLowerCase() === 'hongguo') {
+            badge.textContent = `${pName} • APP EXCLUSIVE (NO MIRROR)`;
+        } else {
+            badge.textContent = `${pName} • ${data.drama.rating || '9.8'} ★`;
+        }
+    }
     if (stats) stats.textContent = `Episodes ${totalEps} • Locked 0 • Selected ${totalEps}`;
     if (desc) desc.textContent = data.drama.description || "Hongguo Short Drama Series Manifest.";
 
@@ -4530,9 +4609,16 @@ async function analyzeEnteredLink() {
         if (data.success && data.drama) {
             dlCurrentDrama = data.drama;
             dlEpisodesList = data.episodes || [];
+            window.dlCatalogMap = window.dlCatalogMap || new Map();
+            window.dlCatalogMap.set(String(data.drama.id), data.drama);
+            dlDramaDetailCache.set(String(data.drama.id), data);
             await loadDramaCatalog(dlSelectedPlatform, "", "all", false);
             selectDramaCard(data.drama.id);
-            showToast(`Found: ${data.drama.title} (${dlEpisodesList.length} EP)`);
+            if (data.playable_count === 0) {
+                showToast(`Title resolved (${data.drama.title}), but no external CDN mirror found yet (App Exclusive).`);
+            } else {
+                showToast(`Found: ${data.drama.title} (${dlEpisodesList.length} EP)`);
+            }
         } else {
             showToast(`${data.error || 'Failed to analyze'}`);
         }
@@ -5445,11 +5531,26 @@ async function downloadAllQueueEpisodes() {
             })
         });
         const data = await res.json();
+        if (!res.ok || data?.success === false) {
+            const errMsg = data?.message || data?.error || 'Could not start download';
+            showToast(`⚠️ ${errMsg}`);
+            appendDownloaderLog(`[${new Date().toLocaleTimeString()}] ⚠️ ${errMsg}`);
+            if (btnAll) {
+                btnAll.disabled = false;
+                btnAll.innerHTML = originalText || `<i class="fa-solid fa-bolt-lightning" style="color:#facc15;"></i> <span id="dl-q-download-all-text">⚡ Download All Episodes (EP 1 - ${total})</span>`;
+            }
+            if (catBtnAll) {
+                catBtnAll.disabled = false;
+                catBtnAll.innerHTML = `<i class="fa-solid fa-bolt-lightning" style="color:#facc15;"></i> <span id="dl-catalog-dl-all-text">⚡ Turbo High-Speed & 100% Full Series</span>`;
+            }
+            return;
+        }
 
         // Start active controlled polling with strict session ID and completion latch
         const currentSessionId = ++dlPollSessionId;
         dlPollActive = true;
         let batchDownloadCompletedNotified = false;
+        let consecutivePollErrors = 0;
 
         async function pollDownloaderStatus() {
             if (!dlPollActive || dlPollSessionId !== currentSessionId) {
@@ -5458,11 +5559,51 @@ async function downloadAllQueueEpisodes() {
 
             try {
                 const sRes = await fetch('/api/downloader/status');
-                const sData = await sRes.json();
+                let sData = null;
+                try {
+                    sData = await sRes.json();
+                } catch (parseErr) {
+                    sData = null;
+                }
 
                 if (!dlPollActive || dlPollSessionId !== currentSessionId) {
                     return;
                 }
+
+                // Never mistake HTTP errors (e.g. 403/500) or non-status payloads for a 0/N finished download!
+                if (!sRes.ok || !sData || typeof sData.is_downloading !== 'boolean') {
+                    const errCode = sData?.error || '';
+                    if (sRes.status === 403 || errCode === 'DEVICE_UNLICENSED' || errCode === 'DEVICE_PERMANENTLY_BANNED') {
+                        dlPollActive = false;
+                        if (dlPollTimer) {
+                            clearTimeout(dlPollTimer);
+                            clearInterval(dlPollTimer);
+                            dlPollTimer = null;
+                        }
+                        if (btnAll) {
+                            btnAll.disabled = false;
+                            btnAll.innerHTML = originalText || `<i class="fa-solid fa-bolt-lightning" style="color:#facc15;"></i> <span id="dl-q-download-all-text">⚡ Download All Episodes (EP 1 - ${total})</span>`;
+                        }
+                        if (catBtnAll) {
+                            catBtnAll.disabled = false;
+                            catBtnAll.innerHTML = `<i class="fa-solid fa-bolt-lightning" style="color:#facc15;"></i> <span id="dl-catalog-dl-all-text">⚡ Turbo High-Speed & 100% Full Series</span>`;
+                        }
+                        const licMsg = sData?.message || 'License verification required while polling download status.';
+                        showToast(`⚠️ ${licMsg}`);
+                        appendDownloaderLog(`[${new Date().toLocaleTimeString()}] ⚠️ ${licMsg}`);
+                        if (typeof checkLicenseStatus === 'function') {
+                            checkLicenseStatus();
+                        }
+                        return;
+                    }
+                    consecutivePollErrors += 1;
+                    if (consecutivePollErrors < 12 && dlPollActive && dlPollSessionId === currentSessionId) {
+                        dlPollTimer = setTimeout(pollDownloaderStatus, 1000);
+                    }
+                    return;
+                }
+
+                consecutivePollErrors = 0;
 
                 if (sData) {
                     if (sData.last_download_dir) {
@@ -5491,7 +5632,7 @@ async function downloadAllQueueEpisodes() {
                         if (dlEpisodesList && dlEpisodesList.length > 0) {
                             dlEpisodesList.forEach((ep, idx) => {
                                 const epNum = parseInt(ep.episode_num || ep.episode_number || (idx + 1));
-                                if (epNum <= curComp || ep.status === 'Completed' || ep.progress === 100) {
+                                if (ep.status === 'Completed' || ep.progress === 100 || (sData.episodes?.length === 0 && epNum <= curComp)) {
                                     ep.status = 'Completed';
                                     ep.progress = 100;
                                 } else if (epNum === activeEpNum || ep.status === 'Downloading') {
@@ -5499,11 +5640,9 @@ async function downloadAllQueueEpisodes() {
                                     let p = ep.progress || activeEpProg;
                                     if (!p || p < 5) p = 15;
                                     ep.progress = Math.min(99, Math.max(5, p));
-                                } else if (epNum > curComp + 1) {
-                                    if (ep.status !== 'Failed') {
-                                        ep.status = 'Queued';
-                                        ep.progress = 0;
-                                    }
+                                } else if (ep.status !== 'Failed' && ep.status !== 'Completed') {
+                                    ep.status = 'Queued';
+                                    ep.progress = ep.progress || 0;
                                 }
                                 updateEpisodeUIState(ep, true);
                             });
@@ -5526,14 +5665,16 @@ async function downloadAllQueueEpisodes() {
                             dlPollTimer = null;
                         }
 
-                        const curComp = sData.stats?.completed ?? 0;
-                        const curFailed = sData.stats?.failed ?? 0;
-                        const curTot = sData.stats?.total ?? total;
-
-                        // Synchronize true episode states from backend
+                        const curTot = sData.stats?.total ?? (dlEpisodesList ? dlEpisodesList.length : total);
                         if (sData.episodes && sData.episodes.length > 0) {
                             dlEpisodesList = sData.episodes;
-                        } else if (dlEpisodesList && dlEpisodesList.length > 0) {
+                        }
+                        const listDone = (dlEpisodesList || []).filter(e => e.status === 'Completed' || e.progress === 100).length;
+                        const curComp = sData.stats?.completed ?? listDone;
+                        const curFailed = sData.stats?.failed ?? Math.max(0, curTot - curComp);
+
+                        // Synchronize remaining episode states if backend did not provide per-episode array
+                        if ((!sData.episodes || sData.episodes.length === 0) && dlEpisodesList && dlEpisodesList.length > 0) {
                             dlEpisodesList.forEach(ep => {
                                 if (ep.status !== 'Completed') {
                                     if (curComp === curTot && curTot > 0) {
@@ -6139,6 +6280,7 @@ async function startBatchDownload() {
         const currentSessionId = ++dlPollSessionId;
         dlPollActive = true;
         let queueBatchCompletedNotified = false;
+        let queuePollErrors = 0;
 
         async function pollBatchQueueStatus() {
             if (!dlPollActive || dlPollSessionId !== currentSessionId) {
@@ -6147,11 +6289,37 @@ async function startBatchDownload() {
 
             try {
                 const sRes = await fetch('/api/downloader/status');
-                const sData = await sRes.json();
+                let sData = null;
+                try {
+                    sData = await sRes.json();
+                } catch (parseErr) {
+                    sData = null;
+                }
 
                 if (!dlPollActive || dlPollSessionId !== currentSessionId) {
                     return;
                 }
+
+                if (!sRes.ok || !sData || typeof sData.is_downloading !== 'boolean') {
+                    const errCode = sData?.error || '';
+                    if (sRes.status === 403 || errCode === 'DEVICE_UNLICENSED' || errCode === 'DEVICE_PERMANENTLY_BANNED') {
+                        dlPollActive = false;
+                        if (dlPollTimer) {
+                            clearTimeout(dlPollTimer);
+                            clearInterval(dlPollTimer);
+                            dlPollTimer = null;
+                        }
+                        showToast(`⚠️ ${sData?.message || 'License verification required.'}`);
+                        return;
+                    }
+                    queuePollErrors += 1;
+                    if (queuePollErrors < 12 && dlPollActive && dlPollSessionId === currentSessionId) {
+                        dlPollTimer = setTimeout(pollBatchQueueStatus, 1000);
+                    }
+                    return;
+                }
+
+                queuePollErrors = 0;
 
                 if (sData) {
                     if (sData.episodes && sData.episodes.length > 0) {
@@ -6174,8 +6342,18 @@ async function startBatchDownload() {
                         }
                         queueBatchCompletedNotified = true;
 
-                        showToast(`🎉 Downloaded all (${selected.length} episodes) 100% complete!`);
-                        appendDownloaderLog(`[${new Date().toLocaleTimeString()}] Batch download finished: ${selected.length} episodes ready in ${path}`);
+                        const qComp = sData.stats?.completed ?? (dlEpisodesList || []).filter(e => e.status === 'Completed' || e.progress === 100).length;
+                        const qTot = sData.stats?.total ?? selected.length;
+                        if (qComp > 0 && qComp >= qTot) {
+                            showToast(`🎉 Downloaded all (${qComp}/${qTot} episodes) 100% complete!`);
+                            appendDownloaderLog(`[${new Date().toLocaleTimeString()}] Batch download finished: ${qComp}/${qTot} episodes ready in ${path}`);
+                        } else if (qComp > 0) {
+                            showToast(`⚠️ Batch finished: ${qComp}/${qTot} episodes downloaded.`);
+                            appendDownloaderLog(`[${new Date().toLocaleTimeString()}] Batch download partial: ${qComp}/${qTot} episodes ready in ${path}`);
+                        } else {
+                            showToast(`❌ Download failed: 0/${qTot} episodes downloaded. Please check network/streams.`);
+                            appendDownloaderLog(`[${new Date().toLocaleTimeString()}] ❌ Batch download failed: 0/${qTot} completed.`);
+                        }
                         return; // Done
                     }
                 }
@@ -6322,8 +6500,8 @@ let currentStoryConfig = {
     khmer_voice: "piseth",
     auto_multi_voice: false,
     source_lang: "auto",
-    whisper_model: "medium",
-    aspect_ratio: "9:16",
+    whisper_model: "auto",
+    aspect_ratio: "original",
     subtitle_mode: "none",
     dubbing_mode: "smart_bgm",
     ducking_volume: "0.15",
@@ -6406,6 +6584,40 @@ function syncStagedCardControls() {
         else if (duckingNum <= 10) bgmBadge.textContent = `${duckingNum}% • Subtle`;
         else if (duckingNum <= 20) bgmBadge.textContent = `${duckingNum}% • Recommended`;
         else bgmBadge.textContent = `${duckingNum}% • Moderate`;
+    }
+
+    syncStagedAspectRatioUI();
+}
+
+function syncStagedAspectRatioUI() {
+    const activeAr = (currentStoryConfig && currentStoryConfig.aspect_ratio) ? currentStoryConfig.aspect_ratio : 'original';
+    const quickSel = document.getElementById('staged-aspect-ratio');
+    if (quickSel) quickSel.value = activeAr;
+    const modalSel = document.getElementById('story-aspect-ratio');
+    if (modalSel) modalSel.value = activeAr;
+    adaptMonitorScreenToVideo();
+}
+
+async function onQuickAspectRatioChange(newRatio) {
+    const validRatio = ['original', '16:9', '9:16'].includes(newRatio) ? newRatio : 'original';
+    currentStoryConfig.aspect_ratio = validRatio;
+    syncStagedAspectRatioUI();
+    adaptMonitorScreenToVideo();
+    const labelMap = {
+        'original': 'Original (Auto 16:9 / 9:16)',
+        '16:9': '16:9 Landscape',
+        '9:16': '9:16 Vertical (Blur BG)'
+    };
+    showToast(`Output Aspect Ratio: ${labelMap[validRatio]}`);
+    appendLiveTerminalLine(`Output aspect ratio set to: ${labelMap[validRatio]}`, "[Video Ratio]", "info");
+    try {
+        await fetch('/api/set-story-config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ aspect_ratio: validRatio })
+        });
+    } catch (e) {
+        console.warn("Save aspect ratio note:", e);
     }
 }
 
@@ -9104,7 +9316,7 @@ async function reRenderCurrentDubbedProjectWithOverlay() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 burn_subtitles: (currentOverlayAssets.subtitleActive || currentStoryConfig.subtitle_mode === "burn"),
-                aspect_ratio: currentDubbedProject.aspect_ratio || currentStoryConfig.aspect_ratio || "9:16",
+                aspect_ratio: currentDubbedProject.aspect_ratio || currentStoryConfig.aspect_ratio || "original",
                 overlay_config: overlayCfg
             })
         });
@@ -9226,14 +9438,14 @@ async function openStorySettingsModal() {
     if (selLang) selLang.value = currentStoryConfig.source_lang || 'auto';
 
     const selWhisper = document.getElementById('story-whisper-model');
-    if (selWhisper) selWhisper.value = currentStoryConfig.whisper_model || 'medium';
+    if (selWhisper) selWhisper.value = currentStoryConfig.whisper_model || 'auto';
 
     const lblProvider = document.getElementById('story-ai-provider-display');
     if (lblProvider) lblProvider.textContent = currentStoryConfig.ai_provider_display || 'Gemini API (Key Pool)';
 
     // Video & Look
     const selAspect = document.getElementById('story-aspect-ratio');
-    if (selAspect) selAspect.value = currentStoryConfig.aspect_ratio || '9:16';
+    if (selAspect) selAspect.value = currentStoryConfig.aspect_ratio || 'original';
 
     const selSub = document.getElementById('story-subtitle-mode');
     if (selSub) selSub.value = currentStoryConfig.subtitle_mode || 'none';
@@ -9462,8 +9674,8 @@ async function saveStorySettings() {
         const voice = (selVoice && selVoice.value === 'sreymom') ? 'sreymom' : 'piseth';
         const isMulti = false;
         const lang = document.getElementById('story-source-lang') ? document.getElementById('story-source-lang').value : 'auto';
-        const whisper = document.getElementById('story-whisper-model') ? document.getElementById('story-whisper-model').value : 'medium';
-        const aspect = document.getElementById('story-aspect-ratio') ? document.getElementById('story-aspect-ratio').value : '9:16';
+        const whisper = document.getElementById('story-whisper-model') ? document.getElementById('story-whisper-model').value : 'auto';
+        const aspect = document.getElementById('story-aspect-ratio') ? document.getElementById('story-aspect-ratio').value : 'original';
         const subtitle = document.getElementById('story-subtitle-mode') ? document.getElementById('story-subtitle-mode').value : 'none';
         const dubMode = document.getElementById('story-dubbing-mode') ? document.getElementById('story-dubbing-mode').value : 'smart_bgm';
         const duckElem = document.getElementById('story-ducking-vol');
@@ -10061,6 +10273,8 @@ function discardStagedVideo(e) {
     // 4. Reset staged data
     stagedVideoFile = null;
     stagedBatchFiles = null;
+    const srcRatioBadge = document.getElementById('staged-source-ratio-badge');
+    if (srcRatioBadge) srcRatioBadge.style.display = 'none';
 
     // 5. Reset overlays
     if (typeof clearOverlayFile === 'function') clearOverlayFile(null, 'logo');
@@ -10263,7 +10477,7 @@ async function startAutoDubbingPipeline(file, customTitle = null) {
     const activeDramaMode = currentStudioPreset === "narration" ? "movie_recap" : "drama_dubbing";
     const activeSourceLang = currentStoryConfig.source_lang || "auto";
     const activeVoiceOverride = (currentStoryConfig.khmer_voice === "sreymom") ? "sreymom" : "piseth";
-    const activeAspectRatio = currentStoryConfig.aspect_ratio || "9:16";
+    const activeAspectRatio = currentStoryConfig.aspect_ratio || "original";
     const activeBurnSubs = (currentOverlayAssets.subtitleActive || currentStoryConfig.subtitle_mode === "burn") ? "true" : "false";
     const overlayConfig = await getOverlayExportConfig();
     if (overlayConfig.logo.active || overlayConfig.blur.active || overlayConfig.text.active || (overlayConfig.lower_third && overlayConfig.lower_third.active) || (overlayConfig.subtitle && overlayConfig.subtitle.active)) {
@@ -10715,7 +10929,7 @@ async function startStudioBatchDubbingPipeline(files, outputMode = 'separate') {
         const dramaMode = currentStudioPreset === "narration" ? "movie_recap" : "drama_dubbing";
         const activeSourceLang = currentStoryConfig.source_lang || "auto";
         const activeVoiceOverride = (currentStoryConfig.khmer_voice === "sreymom") ? "sreymom" : "piseth";
-        const activeAspectRatio = currentStoryConfig.aspect_ratio || "9:16";
+        const activeAspectRatio = currentStoryConfig.aspect_ratio || "original";
         const activeBurnSubs = (currentOverlayAssets.subtitleActive || currentStoryConfig.subtitle_mode === "burn") ? "true" : "false";
 
         let taskId = null;
@@ -11669,7 +11883,7 @@ async function checkForAppUpdates(manual = false) {
         } else {
             // Already on latest official build: confirm Up to Date and hide Update button so user isn't prompted to update again
             if (badgeText) badgeText.textContent = "UP TO DATE • LATEST BUILD";
-            if (subtitle) subtitle.textContent = `កម្មវិធីរបស់អ្នកកំពុងប្រើប្រាស់ Version ថ្មីបំផុត (v${curVer}) រួចហើយ — មិនចាំបាច់ Update ម្ដងទៀតទេ។`;
+            if (subtitle) subtitle.textContent = `Your application is already running the latest version (v${curVer}) — no update needed.`;
             if (btnCancel) btnCancel.textContent = "OK, Close";
             if (btnUpdate) btnUpdate.style.display = 'none';
             if (manual) {
@@ -11744,7 +11958,7 @@ async function executeAppUpdate() {
 
         const data = await res.json();
         if (data.success) {
-            const targetVer = (_latestUpdateInfo && _latestUpdateInfo.latest_version) ? _latestUpdateInfo.latest_version : '2.0.7';
+            const targetVer = (_latestUpdateInfo && _latestUpdateInfo.latest_version) ? _latestUpdateInfo.latest_version : '2.0.8';
             const expectNewVer = Boolean(_latestUpdateInfo && _latestUpdateInfo.has_update);
             if (progressBar) progressBar.style.width = "96%";
             if (progressPct) progressPct.textContent = "96%";

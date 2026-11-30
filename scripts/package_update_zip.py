@@ -45,7 +45,57 @@ EXCLUDED_DATA_FILES = {
     ".update_pending",
     ".ota_installing",
     "update_install.log",
+    ".server_active_devices.json",
 }
+
+
+SECRET_AI_EXACT_FIELDS = {
+    "gemini_api_key", "keys", "keys_raw",
+    "nisay_api_key", "groq_api_key", "groq_keys",
+}
+FORBIDDEN_ZIP_NAMES = {
+    "admin_dashboard.py", "admin_key_generator.py", "license.key",
+    ".sys_anchor", "admin_key_history.json",
+    "deleted_keys.json", "admin_private_key.pem",
+    ".server_active_devices.json",
+}
+
+
+def _is_secret_ai_field(field_name: str) -> bool:
+    low = str(field_name or "").strip().lower()
+    return low in SECRET_AI_EXACT_FIELDS or low.endswith(("_api_key", "_key", "_keys", "_secret", "_token"))
+
+
+def _sanitize_ai_provider_config(raw_text: str) -> bytes:
+    """Strip all user/developer API keys and secrets before bundling into public OTA ZIP."""
+    cfg = json.loads(raw_text)
+    if not isinstance(cfg, dict):
+        raise RuntimeError("ai_provider_config.json must be a JSON object")
+    for k, v in list(cfg.items()):
+        if _is_secret_ai_field(k):
+            cfg[k] = [] if isinstance(v, list) else ""
+    return json.dumps(cfg, indent=2, ensure_ascii=False).encode("utf-8")
+
+
+def _verify_packaged_zip(zip_path: Path) -> None:
+    """Verify CRC integrity and fail-closed if any secrets or admin files exist inside the archive."""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        bad = zf.testzip()
+        if bad:
+            raise RuntimeError(f"Packaged archive CRC error in entry: {bad}")
+        for name in zf.namelist():
+            norm = name.replace("\\", "/").lower()
+            base_name = norm.rsplit("/", 1)[-1]
+            if base_name in FORBIDDEN_ZIP_NAMES or base_name.endswith((".pem", ".key")):
+                raise RuntimeError(f"Forbidden private/admin entry in OTA archive: {name}")
+            if norm == "data/ai_provider_config.json":
+                bundled_cfg = json.loads(zf.read(name).decode("utf-8"))
+                leaked = [
+                    k for k, v in bundled_cfg.items()
+                    if _is_secret_ai_field(k) and bool(v)
+                ]
+                if leaked:
+                    raise RuntimeError(f"Secret AI key fields leaked into OTA archive: {leaked}")
 
 
 def compute_sha256(path: Path) -> str:
@@ -172,15 +222,9 @@ def package_update_zip(base_dir: Path | None = None) -> Path:
                         full_p = Path(root) / f
                         rel_p = str(full_p.relative_to(base_dir)).replace("\\", "/")
                         if f == "ai_provider_config.json":
-                            try:
-                                cfg = json.loads(full_p.read_text(encoding="utf-8"))
-                                cfg["gemini_api_key"] = ""
-                                cfg["keys"] = []
-                                cfg["keys_raw"] = ""
-                                zf.writestr(rel_p, json.dumps(cfg, indent=2, ensure_ascii=False).encode("utf-8"))
-                                continue
-                            except Exception:
-                                pass
+                            sanitized_bytes = _sanitize_ai_provider_config(full_p.read_text(encoding="utf-8"))
+                            zf.writestr(rel_p, sanitized_bytes)
+                            continue
                         zf.write(full_p, rel_p)
 
             # 5. Client scripts
@@ -196,11 +240,8 @@ def package_update_zip(base_dir: Path | None = None) -> Path:
             if vjson.exists():
                 zf.write(vjson, "_internal/version.json")
 
-        # Verify ZIP CRC integrity before replacing production zip
-        with zipfile.ZipFile(temp_zip, "r") as zf_check:
-            bad = zf_check.testzip()
-            if bad:
-                raise RuntimeError(f"Packaged archive CRC error in entry: {bad}")
+        # Verify ZIP CRC integrity and ensure zero leaked credentials before replacing production zip
+        _verify_packaged_zip(temp_zip)
 
     if zip_path.exists():
         zip_path.unlink(missing_ok=True)

@@ -253,7 +253,7 @@
 
                         <!-- Apple Pro Empty State View (Visible when no video loaded) -->
                         <div class="monitor-empty-state" id="monitor-empty-state" onclick="event.stopPropagation();">
-                            <div class="monitor-empty-badge"><i class="fa-solid fa-film"></i> 9:16 VERTICAL</div>
+                            <div class="monitor-empty-badge"><i class="fa-solid fa-film"></i> AUTO (16:9 / 9:16)</div>
                             <div class="monitor-empty-icon-wrap">
                                 <i class="fa-solid fa-clapperboard"></i>
                             </div>
@@ -376,6 +376,18 @@
                                             <i class="fa-solid fa-folder icon-overlay"></i>
                                             <span>Overlay</span>
                                         </button>
+                                        <div class="staged-aspect-toolbar-right" onclick="event.stopPropagation()">
+                                            <span class="staged-source-ratio-badge" id="staged-source-ratio-badge" title="Detected Original Video Ratio" style="display:none;">16:9</span>
+                                            <label for="staged-aspect-ratio" class="staged-aspect-label" title="Output Aspect Ratio">
+                                                <i class="fa-solid fa-crop-simple"></i>
+                                                <span>Output:</span>
+                                            </label>
+                                            <select id="staged-aspect-ratio" class="staged-aspect-select" onchange="onQuickAspectRatioChange(this.value)" title="Select Output Video Aspect Ratio">
+                                                <option value="original" selected>Original (Auto 16:9 / 9:16)</option>
+                                                <option value="16:9">16:9 Landscape</option>
+                                                <option value="9:16">9:16 Vertical (Blur BG)</option>
+                                            </select>
+                                        </div>
                                     </div>
 
                                     <!-- Unified Joined Overlay Frame (Logo on Top, Add Blur Underneath, Joined Together in 1 Frame) -->
@@ -1836,7 +1848,7 @@
                     <div class="capcut-update-brand">
                         <img src="check_update_logo.png?v=2.0" class="capcut-brand-logo" alt="SN Tool Logo">
                         <span class="capcut-brand-title">SN TOOL</span>
-                        <span class="capcut-pro-tag">v<span id="update-header-ver">2.0.7</span></span>
+                        <span class="capcut-pro-tag">v<span id="update-header-ver">2.0.8</span></span>
                     </div>
                     <button type="button" class="capcut-close-btn" onclick="closeModal('modal-update')" title="Close">✕</button>
                 </div>
@@ -1855,15 +1867,15 @@
                         <i class="fa-solid fa-sparkles"></i> <span id="update-badge-text">NEW RELEASE AVAILABLE</span>
                     </div>
 
-                    <h2 class="capcut-main-title" id="update-main-title">What's New in v<span id="update-lat-title">2.0.7</span></h2>
+                    <h2 class="capcut-main-title" id="update-main-title">What's New in v<span id="update-lat-title">2.0.8</span></h2>
                     <p class="capcut-subtitle" id="update-subtitle">
-                        Official v2.0.7 release featuring 1080p Muxed Video+Audio Downloader fix, SHA-256 verified OTA engine, and instant restart sync.
+                        Official v2.0.8 release featuring authentic Piseth &amp; Sreymom Edge-TTS fix, smarter Khmer drama translation, Whisper Auto STT, and streamlined Downloader.
                     </p>
 
                     <!-- WHAT'S NEW Release Notes Box (Direct, Clean, Non-Cluttered) -->
                     <div class="capcut-notes-panel" id="update-custom-notes-panel">
                         <div class="capcut-notes-header">
-                            <span><i class="fa-solid fa-sparkles"></i> WHAT'S NEW IN v<span id="update-notes-ver">2.0.7</span></span>
+                            <span><i class="fa-solid fa-sparkles"></i> WHAT'S NEW IN v<span id="update-notes-ver">2.0.8</span></span>
                             <span class="capcut-notes-tag"><i class="fa-solid fa-cloud"></i> Cloud CDN</span>
                         </div>
                         <div class="capcut-notes-content" id="update-release-notes">
@@ -1897,7 +1909,7 @@
                             Remind Me Later
                         </button>
                         <button type="button" id="btn-do-update" class="capcut-pill-btn capcut-btn-gold" onclick="executeAppUpdate()">
-                            <i class="fa-solid fa-cloud-arrow-down"></i> <span id="btn-do-update-text">Update Now (v2.0.7)</span>
+                            <i class="fa-solid fa-cloud-arrow-down"></i> <span id="btn-do-update-text">Update Now (v2.0.8)</span>
                         </button>
                     </div>
                 </div>
@@ -1983,11 +1995,12 @@
                                 <div class="ai-field-group">
                                     <label class="ai-field-label">TRANSCRIPTION MODEL (WHISPER)</label>
                                     <select id="story-whisper-model" class="ai-gold-select">
-                                        <option value="medium" selected>Medium</option>
-                                        <option value="large-v3">Large-v3</option>
-                                        <option value="small">Small</option>
-                                        <option value="base">Base</option>
-                                        <option value="tiny">Tiny</option>
+                                        <option value="auto" selected>Auto (Recommended - Fast CPU / Best GPU)</option>
+                                        <option value="base">Base (Fast ~141MB)</option>
+                                        <option value="small">Small (~465MB)</option>
+                                        <option value="medium">Medium (~1.5GB GPU)</option>
+                                        <option value="large-v3">Large-v3 (~2.9GB GPU)</option>
+                                        <option value="tiny">Tiny (~75MB Ultra-Light)</option>
                                     </select>
                                 </div>
                             </div>
@@ -2004,9 +2017,9 @@
                                 <div class="ai-field-group" style="margin-bottom:14px;">
                                     <label class="ai-field-label">TARGET ASPECT RATIO</label>
                                     <select id="story-aspect-ratio" class="ai-gold-select">
-                                        <option value="9:16" selected>9:16 Vertical (TikTok, Reels, Shorts)</option>
+                                        <option value="original" selected>Original Aspect Ratio (រក្សាទំហំដើម 16:9 / 9:16)</option>
                                         <option value="16:9">16:9 Landscape (YouTube, Facebook)</option>
-                                        <option value="original">Original Aspect Ratio</option>
+                                        <option value="9:16">9:16 Vertical (TikTok, Reels, Shorts - Blur BG)</option>
                                     </select>
                                 </div>
 
@@ -2922,7 +2935,7 @@
                     <div class="license-gate-footer">
                         <div class="license-gate-footer-badge">
                             <i class="fa-solid fa-shield-halved" style="color:#facc15;"></i>
-                            <span id="gate-security-version">SN TOOL Security Engine • v2.0.0</span>
+                            <span id="gate-security-version">SN TOOL Security Engine • v2.0.8</span>
                         </div>
                     </div>
                 </div>

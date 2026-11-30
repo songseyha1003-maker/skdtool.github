@@ -31,7 +31,7 @@ def main():
     installed_d = Path(r"D:\SN_TOOL")
 
     v_file = base_dir / "version.json"
-    target_ver = "2.0.7"
+    target_ver = "2.0.8"
     if v_file.exists():
         try:
             target_ver = str(json.loads(v_file.read_text(encoding="utf-8")).get("version") or target_ver)
@@ -72,6 +72,10 @@ def main():
     ]
 
     print("\n[*] Updating Python source modules and compiling bytecode...")
+    for root_d, int_d in targets:
+        for pc_dir in (root_d / "__pycache__", int_d / "__pycache__"):
+            if pc_dir.exists():
+                shutil.rmtree(pc_dir, ignore_errors=True)
     for mod in python_modules:
         src = base_dir / mod
         if src.exists():
@@ -114,7 +118,7 @@ def main():
     print("\n[*] Updating data catalogs and story configs...")
     data_files = [
         "ai_provider_config.json", "update_config.json", "cloud_manifest.json", "story_config.json",
-        "drama_dictionary.json", "shortmax_all_dramas.json",
+        "drama_dictionary.json", "hongguo_db.py", "shortmax_all_dramas.json",
         "reelshort_all_dramas.json", "ai_dramas_streams.json", "license_keys_online.json",
         "revoked_keys.json", "hongguo_catalog.db"
     ]
@@ -130,9 +134,10 @@ def main():
         if target_ai_path.exists():
             try:
                 old_ai = json.loads(target_ai_path.read_text(encoding="utf-8"))
-                for k in ("gemini_api_key", "keys", "keys_raw", "nisay_api_key"):
-                    if old_ai.get(k):
-                        preserved_ai[k] = old_ai[k]
+                for k, v in old_ai.items():
+                    low = str(k).lower()
+                    if v and (low in ("gemini_api_key", "keys", "keys_raw", "nisay_api_key", "groq_api_key", "groq_keys") or low.endswith(("_api_key", "_keys"))):
+                        preserved_ai[k] = v
             except Exception:
                 pass
 

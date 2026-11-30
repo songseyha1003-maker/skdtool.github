@@ -9,10 +9,13 @@ Category-aware Premium Khmer translation (Standard Khmer Orthography).
 Forbidden: Audio transcription, acoustic diarization, image generation, unrelated chat.
 """
 
+import html
 import os
 import sys
 import json
 import time
+import hashlib
+import threading
 from pathlib import Path
 import concurrent.futures
 from typing import Dict, Any, List, Optional, Union
@@ -42,12 +45,35 @@ def get_nisay_session() -> requests.Session:
         _SESSION.mount("http://", adapter)
     return _SESSION
 
-# ⚡ Persistent Disk & Memory Cache for recurring dialogue phrases (0ms instant resolution)
-CACHE_DIR = Path("data/cache")
+def _get_writable_cache_dir() -> Path:
+    """Resolve a writable cache directory, falling back to %LOCALAPPDATA% on read-only installs."""
+    candidates = [
+        Path("data/cache"),
+        Path(__file__).resolve().parent / "data" / "cache",
+    ]
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        candidates.append(Path(local_app) / "SN_TOOL" / "cache")
+    candidates.append(Path.home() / ".sn_tool_cache")
+
+    for c in candidates:
+        try:
+            c.mkdir(parents=True, exist_ok=True)
+            probe = c / ".wtest"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return c
+        except Exception:
+            continue
+    return Path.home() / ".sn_tool_cache"
+
+
+# Persistent Disk & Memory Cache for recurring dialogue phrases (0ms instant resolution)
+CACHE_DIR = _get_writable_cache_dir()
 CACHE_FILE = CACHE_DIR / "translation_cache.json"
 
 def _load_persistent_cache() -> Dict[str, str]:
-    for p in [CACHE_FILE, Path(__file__).resolve().parent / "data" / "cache" / "translation_cache.json"]:
+    for p in [CACHE_FILE, Path("data/cache/translation_cache.json"), Path(__file__).resolve().parent / "data" / "cache" / "translation_cache.json"]:
         if p.exists():
             try:
                 with open(p, "r", encoding="utf-8") as f:
@@ -58,18 +84,21 @@ def _load_persistent_cache() -> Dict[str, str]:
                 pass
     return {}
 
+_CACHE_LOCK = threading.RLock()
 _TRANSLATION_CACHE: Dict[str, str] = _load_persistent_cache()
 _NEW_CACHE_COUNT = 0
 
 def _save_persistent_cache():
-    try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = CACHE_FILE.with_suffix(f".tmp_{os.urandom(3).hex()}")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_TRANSLATION_CACHE, f, ensure_ascii=False, indent=2)
-        tmp.replace(CACHE_FILE)
-    except Exception:
-        pass
+    with _CACHE_LOCK:
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            snapshot = dict(_TRANSLATION_CACHE)
+            tmp = CACHE_FILE.with_suffix(f".tmp_{os.urandom(3).hex()}")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snapshot, f, ensure_ascii=False, indent=2)
+            tmp.replace(CACHE_FILE)
+        except Exception:
+            pass
 
 def cache_translation(src: str, km: str):
     global _NEW_CACHE_COUNT
@@ -77,11 +106,12 @@ def cache_translation(src: str, km: str):
     k = (km or "").strip()
     # Strictly reject caching if translation contains untranslated Chinese characters
     if s and k and not any('\u4e00' <= c <= '\u9fff' for c in k):
-        _TRANSLATION_CACHE[s] = k
-        _NEW_CACHE_COUNT += 1
-        if _NEW_CACHE_COUNT >= 8:
-            _save_persistent_cache()
-            _NEW_CACHE_COUNT = 0
+        with _CACHE_LOCK:
+            _TRANSLATION_CACHE[s] = k
+            _NEW_CACHE_COUNT += 1
+            if _NEW_CACHE_COUNT >= 8:
+                _save_persistent_cache()
+                _NEW_CACHE_COUNT = 0
 
 
 _VAULT_TOKEN_B64 = "NDMpOyN3MzQudygpd2k5YmxiOzg4PGprPm5jYzxiO2JtbWI/ajloamo+ajk5"
@@ -154,42 +184,196 @@ SUPPORTED_CATEGORIES = {
 }
 
 
-# ⚡ Persistent Circuit Breaker for upstream provider outages (prevents pipeline freezing)
+# ⚡ Persistent Key Health & Circuit Breaker (prevents repeated 401/403 loops across client PCs)
 _NISAY_CIRCUIT_OPEN_UNTIL = 0.0
+_NISAY_CIRCUIT_KEY_FP = ""
 CIRCUIT_FILE = CACHE_DIR / "nisay_circuit.dat"
+KEY_HEALTH_FILE = CACHE_DIR / "ai_key_health.json"
+_KEY_HEALTH_LOCK = threading.Lock()
+_KEY_HEALTH_MEM: Optional[Dict[str, Dict[str, Any]]] = None
 
-def is_nisay_circuit_open() -> bool:
-    global _NISAY_CIRCUIT_OPEN_UNTIL
+
+def get_key_fingerprint(key: str) -> str:
+    clean = str(key or "").strip()
+    if not clean:
+        return ""
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
+
+
+def get_pool_signature(keys: List[str]) -> str:
+    cleaned = sorted({get_key_fingerprint(k) for k in (keys or []) if str(k or "").strip()})
+    if not cleaned:
+        return ""
+    return hashlib.sha256("|".join(cleaned).encode("utf-8")).hexdigest()[:16]
+
+
+def _load_key_health_unlocked() -> Dict[str, Dict[str, Any]]:
+    global _KEY_HEALTH_MEM
+    if _KEY_HEALTH_MEM is not None:
+        return _KEY_HEALTH_MEM
+    data: Dict[str, Dict[str, Any]] = {"keys": {}, "pools": {}}
+    if KEY_HEALTH_FILE.exists():
+        try:
+            raw = json.loads(KEY_HEALTH_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data["keys"] = raw.get("keys") if isinstance(raw.get("keys"), dict) else {}
+                data["pools"] = raw.get("pools") if isinstance(raw.get("pools"), dict) else {}
+        except Exception:
+            pass
+    _KEY_HEALTH_MEM = data
+    return _KEY_HEALTH_MEM
+
+
+def _save_key_health_unlocked(state: Dict[str, Dict[str, Any]]) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = KEY_HEALTH_FILE.with_suffix(f".tmp_{os.urandom(3).hex()}")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(KEY_HEALTH_FILE)
+    except Exception:
+        pass
+
+
+def is_ai_key_bad(provider: str, key: str) -> bool:
+    fp = get_key_fingerprint(key)
+    if not fp:
+        return False
+    entry_id = f"{provider.lower().strip()}:{fp}"
+    now = time.time()
+    with _KEY_HEALTH_LOCK:
+        state = _load_key_health_unlocked()
+        rec = state["keys"].get(entry_id)
+        if not isinstance(rec, dict):
+            return False
+        until = float(rec.get("until", 0.0) or 0.0)
+        if now < until:
+            return True
+        state["keys"].pop(entry_id, None)
+        _save_key_health_unlocked(state)
+    return False
+
+
+def mark_ai_key_bad(provider: str, key: str, ttl_sec: float = 1800.0, reason: str = "") -> None:
+    fp = get_key_fingerprint(key)
+    if not fp:
+        return
+    entry_id = f"{provider.lower().strip()}:{fp}"
+    until = time.time() + max(10.0, float(ttl_sec))
+    with _KEY_HEALTH_LOCK:
+        state = _load_key_health_unlocked()
+        state["keys"][entry_id] = {"until": until, "reason": str(reason or "")[:80]}
+        _save_key_health_unlocked(state)
+
+
+def is_ai_pool_bad(provider: str, pool_sig: str) -> bool:
+    if not pool_sig:
+        return False
+    entry_id = f"{provider.lower().strip()}:{pool_sig}"
+    now = time.time()
+    with _KEY_HEALTH_LOCK:
+        state = _load_key_health_unlocked()
+        rec = state["pools"].get(entry_id)
+        if not isinstance(rec, dict):
+            return False
+        until = float(rec.get("until", 0.0) or 0.0)
+        if now < until:
+            return True
+        state["pools"].pop(entry_id, None)
+        _save_key_health_unlocked(state)
+    return False
+
+
+def mark_ai_pool_bad(provider: str, pool_sig: str, ttl_sec: float = 1800.0, reason: str = "") -> None:
+    if not pool_sig:
+        return
+    entry_id = f"{provider.lower().strip()}:{pool_sig}"
+    until = time.time() + max(10.0, float(ttl_sec))
+    with _KEY_HEALTH_LOCK:
+        state = _load_key_health_unlocked()
+        state["pools"][entry_id] = {"until": until, "reason": str(reason or "")[:80]}
+        _save_key_health_unlocked(state)
+
+
+def clear_ai_key_health(provider: Optional[str] = None) -> None:
+    with _KEY_HEALTH_LOCK:
+        state = _load_key_health_unlocked()
+        if provider:
+            prefix = f"{provider.lower().strip()}:"
+            state["keys"] = {k: v for k, v in state["keys"].items() if not k.startswith(prefix)}
+            state["pools"] = {k: v for k, v in state["pools"].items() if not k.startswith(prefix)}
+        else:
+            state["keys"] = {}
+            state["pools"] = {}
+        _save_key_health_unlocked(state)
+    if not provider or provider.lower().strip() == "nisay":
+        reset_nisay_circuit()
+
+
+def is_nisay_circuit_open(key: Optional[str] = None) -> bool:
+    """Check whether Nisay Cloud API circuit is open (either global or for a specific key)."""
+    global _NISAY_CIRCUIT_OPEN_UNTIL, _NISAY_CIRCUIT_KEY_FP
+    resolved = str(key or "").strip()
+    if resolved and is_ai_key_bad("nisay", resolved):
+        return True
     now = time.time()
     if now < _NISAY_CIRCUIT_OPEN_UNTIL:
+        if resolved and _NISAY_CIRCUIT_KEY_FP and get_key_fingerprint(resolved) != _NISAY_CIRCUIT_KEY_FP:
+            return False
         return True
     try:
         if CIRCUIT_FILE.exists():
-            val = float(CIRCUIT_FILE.read_text(encoding="utf-8").strip())
+            raw = CIRCUIT_FILE.read_text(encoding="utf-8").strip()
+            parts = raw.split("|", 1)
+            val = float(parts[0])
+            tripped_fp = parts[1].strip() if len(parts) > 1 else ""
+            if resolved and tripped_fp and get_key_fingerprint(resolved) != tripped_fp:
+                return False
             if now < val:
                 _NISAY_CIRCUIT_OPEN_UNTIL = val
+                _NISAY_CIRCUIT_KEY_FP = tripped_fp
                 return True
     except Exception:
         pass
     return False
 
-def trip_nisay_circuit(duration_sec: float = 300.0):
-    global _NISAY_CIRCUIT_OPEN_UNTIL
+
+def trip_nisay_circuit(duration_sec: float = 300.0, key: Optional[str] = None):
+    global _NISAY_CIRCUIT_OPEN_UNTIL, _NISAY_CIRCUIT_KEY_FP
+    resolved = str(key or "").strip()
+    fp = get_key_fingerprint(resolved) if resolved else ""
+    if resolved:
+        mark_ai_key_bad("nisay", resolved, ttl_sec=duration_sec, reason="circuit_tripped")
     _NISAY_CIRCUIT_OPEN_UNTIL = time.time() + duration_sec
+    _NISAY_CIRCUIT_KEY_FP = fp
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        CIRCUIT_FILE.write_text(str(_NISAY_CIRCUIT_OPEN_UNTIL), encoding="utf-8")
+        payload = f"{_NISAY_CIRCUIT_OPEN_UNTIL}|{fp}" if fp else str(_NISAY_CIRCUIT_OPEN_UNTIL)
+        CIRCUIT_FILE.write_text(payload, encoding="utf-8")
     except Exception:
         pass
 
+
 def reset_nisay_circuit():
-    global _NISAY_CIRCUIT_OPEN_UNTIL
+    global _NISAY_CIRCUIT_OPEN_UNTIL, _NISAY_CIRCUIT_KEY_FP
     _NISAY_CIRCUIT_OPEN_UNTIL = 0.0
+    _NISAY_CIRCUIT_KEY_FP = ""
     try:
         if CIRCUIT_FILE.exists():
             CIRCUIT_FILE.unlink(missing_ok=True)
     except Exception:
         pass
+
+def _clean_google_text(raw_text: str, entity_glossary: Optional[Dict[str, str]] = None) -> str:
+    """Decode HTML entities, strip stray outer quotes, and apply character/glossary mappings."""
+    cleaned = html.unescape(str(raw_text or "")).strip()
+    if len(cleaned) >= 2 and ((cleaned[0] == '"' and cleaned[-1] == '"') or (cleaned[0] == "'" and cleaned[-1] == "'")):
+        cleaned = cleaned[1:-1].strip()
+    if entity_glossary and cleaned:
+        for k, v in entity_glossary.items():
+            if k and v and k in cleaned:
+                cleaned = cleaned.replace(k, v)
+    return cleaned
+
 
 def _google_fallback_single(src_t: str, entity_glossary: Optional[Dict[str, str]] = None) -> str:
     s_clean = (src_t or "").strip()
@@ -208,12 +392,7 @@ def _google_fallback_single(src_t: str, entity_glossary: Optional[Dict[str, str]
             if fb_data and isinstance(fb_data, list) and fb_data[0]:
                 joined = "".join([part[0] for part in fb_data[0] if part and part[0]]).strip()
                 if joined:
-                    # Apply entity glossary post-translation so character names are mapped properly
-                    if entity_glossary:
-                        for k, v in entity_glossary.items():
-                            if k and v and k in joined:
-                                joined = joined.replace(k, v)
-                    return joined
+                    return _clean_google_text(joined, entity_glossary)
     except Exception:
         pass
     return s_clean
@@ -260,10 +439,14 @@ def _google_fallback_batch(texts: List[str], entity_glossary: Optional[Dict[str,
                     if getattr(r, 'status', 200) == 200:
                         raw_json = json.loads(r.read().decode('utf-8'))
                         if isinstance(raw_json, list) and len(raw_json) == len(b_slice):
-                            batch_translated = [str(x or "").strip() for x in raw_json]
+                            parsed_batch = []
+                            for x in raw_json:
+                                val = x[0] if isinstance(x, list) and x else x
+                                parsed_batch.append(_clean_google_text(str(val or ""), entity_glossary))
+                            batch_translated = parsed_batch
                             break
                         elif isinstance(raw_json, str) and len(b_slice) == 1:
-                            batch_translated = [raw_json.strip()]
+                            batch_translated = [_clean_google_text(raw_json, entity_glossary)]
                             break
             except Exception:
                 time.sleep(0.3 * (attempt + 1))
@@ -274,10 +457,6 @@ def _google_fallback_batch(texts: List[str], entity_glossary: Optional[Dict[str,
                     single_res = _google_fallback_single(clean_slice[i], entity_glossary)
                     results[b_start + i] = single_res if single_res else trans_line
                 else:
-                    if entity_glossary:
-                        for k, v in entity_glossary.items():
-                            if k and v and k in trans_line:
-                                trans_line = trans_line.replace(k, v)
                     results[b_start + i] = trans_line
         else:
             for i, single_text in enumerate(clean_slice):
@@ -353,16 +532,17 @@ def translate_khmer(
     uncached_indices: List[int] = []
     uncached_texts: List[str] = []
 
-    for i, t in enumerate(payload_text):
-        s_clean = (t or "").strip()
-        cached = _TRANSLATION_CACHE.get(s_clean, "")
-        if not s_clean:
-            resolved_map[i] = ""
-        elif cached and not any('\u4e00' <= c <= '\u9fff' for c in cached):
-            resolved_map[i] = cached
-        else:
-            uncached_indices.append(i)
-            uncached_texts.append(t)
+    with _CACHE_LOCK:
+        for i, t in enumerate(payload_text):
+            s_clean = (t or "").strip()
+            cached = _TRANSLATION_CACHE.get(s_clean, "")
+            if not s_clean:
+                resolved_map[i] = ""
+            elif cached and not any('\u4e00' <= c <= '\u9fff' for c in cached):
+                resolved_map[i] = cached
+            else:
+                uncached_indices.append(i)
+                uncached_texts.append(t)
 
     # If all items were already cached, return immediately with zero network latency
     if not uncached_texts:
@@ -375,7 +555,7 @@ def translate_khmer(
 
     # If circuit is open due to recent outage/403, immediately engage fast parallel fallback
     translated_batch = None
-    if is_nisay_circuit_open():
+    if is_nisay_circuit_open(resolved_key):
         last_error = "Nisay Cloud API circuit temporarily open"
     else:
         session = get_nisay_session()
@@ -403,8 +583,8 @@ def translate_khmer(
                 )
 
                 if resp.status_code in (401, 403):
-                    trip_nisay_circuit(120.0)
-                    last_error = f"HTTP {resp.status_code} Forbidden (Invalid or expired key)"
+                    trip_nisay_circuit(1800.0, key=resolved_key)
+                    last_error = f"HTTP {resp.status_code} Forbidden (Invalid or disabled key)"
                     break
 
                 if resp.status_code == 429:
@@ -444,7 +624,7 @@ def translate_khmer(
 
             except requests.RequestException as e:
                 if "403" in str(e) or "401" in str(e):
-                    trip_nisay_circuit(120.0)
+                    trip_nisay_circuit(1800.0, key=resolved_key)
                     last_error = str(e)
                     break
                 if "Read timed out" in str(e) or "ConnectTimeout" in str(e):
@@ -495,6 +675,44 @@ def translate_khmer(
     return final_res if is_batch else final_res[0]
 
 
+def _load_optional_ai_keys() -> Dict[str, Any]:
+    """Read optional user-configured Gemini/Groq keys from env or ai_provider_config.json."""
+    gemini_keys: List[str] = []
+    groq_keys: List[str] = []
+
+    env_gem = os.environ.get("GEMINI_API_KEY", "")
+    for k in env_gem.replace(",", "\n").splitlines():
+        ks = k.strip()
+        if ks.startswith("AIzaSy") and ks not in gemini_keys:
+            gemini_keys.append(ks)
+    env_groq = os.environ.get("GROQ_API_KEY", "").strip()
+    if env_groq.startswith("gsk_"):
+        groq_keys.append(env_groq)
+
+    for cfg_path in [
+        Path("data/ai_provider_config.json"),
+        Path(__file__).resolve().parent / "data" / "ai_provider_config.json",
+    ]:
+        if cfg_path.exists():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                for gk in ([cfg.get("gemini_api_key", "")] + list(cfg.get("keys") or [])):
+                    ks = str(gk or "").strip()
+                    if ks.startswith("AIzaSy") and ks not in gemini_keys:
+                        gemini_keys.append(ks)
+                single_groq = str(cfg.get("groq_api_key") or "").strip()
+                if single_groq.startswith("gsk_") and single_groq not in groq_keys:
+                    groq_keys.append(single_groq)
+                for qk in (cfg.get("groq_keys") or []):
+                    qs = str(qk or "").strip()
+                    if qs.startswith("gsk_") and qs not in groq_keys:
+                        groq_keys.append(qs)
+                break
+            except Exception:
+                pass
+    return {"gemini_keys": gemini_keys, "groq_keys": groq_keys}
+
+
 def generate_gemini_recap_script(
     transcript_or_dialogues: Union[str, List[Dict[str, Any]]],
     drama_title: str = "",
@@ -504,17 +722,10 @@ def generate_gemini_recap_script(
     timeout: int = 120
 ) -> str:
     """
-    Generate an engaging, viral Cambodian Facebook & TikTok Movie Recap script
-    (សម្រាយសាច់រឿង) using Gemini 3.8 Flash High on Nisay Cloud Server.
+    Generate an engaging, viral Cambodian Facebook & TikTok Movie Recap script (សម្រាយសាច់រឿង).
+    Cascade: Nisay Cloud -> User Gemini Key -> User Groq Key -> Structured Full-Story Khmer Recap.
     """
     resolved_key = (api_key or get_nisay_api_key()).strip()
-    if not resolved_key or resolved_key == "nisay-YOUR_API_KEY":
-        raise ValueError("Missing NISAY_API_KEY for Gemini 3.8 Flash Recap Generator.")
-
-    headers = {
-        "Authorization": f"Bearer {resolved_key}",
-        "Content-Type": "application/json"
-    }
 
     # Format transcript lines
     if isinstance(transcript_or_dialogues, list):
@@ -553,25 +764,91 @@ Input Video Dialogue / Transcript:
 
 Write the complete viral Khmer Movie Recap script (សម្រាយសាច់រឿង) ready for voice dubbing and Facebook/TikTok publishing:"""
 
-    payload = {
-        "model": MANDATORY_MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ],
-        "temperature": 0.35
-    }
+    # 1. Try Nisay Cloud Chat if key is present and circuit is healthy
+    if resolved_key and resolved_key != "nisay-YOUR_API_KEY" and not is_nisay_circuit_open(resolved_key):
+        headers = {
+            "Authorization": f"Bearer {resolved_key}",
+            "Content-Type": "application/json"
+        }
+        payload = {
+            "model": MANDATORY_MODEL,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            "temperature": 0.35
+        }
+        try:
+            resp = get_nisay_session().post(CHAT_ENDPOINT, headers=headers, json=payload, timeout=(4.0, timeout))
+            if resp.status_code in (401, 403):
+                trip_nisay_circuit(1800.0, key=resolved_key)
+            else:
+                resp.raise_for_status()
+                res_data = resp.json()
+                out = res_data["choices"][0]["message"]["content"]
+                if out and str(out).strip():
+                    return str(out).strip()
+        except Exception as e:
+            print(f"Gemini 3.8 Flash Movie Recap generation warning: {e}")
 
-    try:
-        resp = requests.post(CHAT_ENDPOINT, headers=headers, json=payload, timeout=timeout)
-        resp.raise_for_status()
-        res_data = resp.json()
-        return res_data["choices"][0]["message"]["content"]
-    except Exception as e:
-        print(f"Gemini 3.8 Flash Movie Recap generation warning: {e}")
-        # Fallback to translate_khmer
-        summary_prompt = f"សម្រាយរឿង {title_str}៖ " + content_block[:500]
-        return str(translate_khmer(summary_prompt, category="chinese_general"))
+    # 2. Try user-configured Gemini / Groq chat models if available
+    opt_keys = _load_optional_ai_keys()
+    for gk in opt_keys.get("gemini_keys", [])[:2]:
+        try:
+            from google import genai
+            from google.genai import types
+            client = genai.Client(api_key=gk)
+            g_resp = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=0.35
+                )
+            )
+            if g_resp and getattr(g_resp, "text", None) and g_resp.text.strip():
+                return g_resp.text.strip()
+        except Exception:
+            continue
+
+    raw_groq = opt_keys.get("groq_keys", [])
+    groq_pool_sig = get_pool_signature(raw_groq)
+    if raw_groq and not (groq_pool_sig and is_ai_pool_bad("groq", groq_pool_sig)):
+        for qk in raw_groq[:3]:
+            if is_ai_key_bad("groq", qk):
+                continue
+            try:
+                resp = get_nisay_session().post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {qk}", "Content-Type": "application/json"},
+                    json={
+                        "model": "llama-3.3-70b-versatile",
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt}
+                        ],
+                        "temperature": 0.35
+                    },
+                    timeout=(4.0, 25.0)
+                )
+                if resp.status_code in (401, 403):
+                    mark_ai_key_bad("groq", qk, ttl_sec=1800.0, reason=f"http_{resp.status_code}")
+                    continue
+                if resp.status_code == 200:
+                    out = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+                    if out and str(out).strip():
+                        return str(out).strip()
+            except Exception:
+                continue
+
+    # 3. Bulletproof Structured Full-Story Khmer Recap Fallback (zero 500-char truncation)
+    from recap_engine import RecapEngine
+    return RecapEngine.build_structured_khmer_recap(
+        transcript_or_dialogues=transcript_or_dialogues,
+        drama_title=drama_title,
+        genre=genre,
+        voice=voice
+    )
 
 
 def main():

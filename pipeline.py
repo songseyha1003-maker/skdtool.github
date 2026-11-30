@@ -198,15 +198,16 @@ SAMPLE_DRAMAS = {
 class ProjectManager:
     def __init__(self):
         self.translator = DramaTranslator()
-        cfg_model = "base"
+        cfg_model = "auto"
         try:
             cfg_file = Path("data/story_config.json")
             if cfg_file.exists():
                 with open(cfg_file, "r", encoding="utf-8") as f:
-                    cfg_model = json.load(f).get("whisper_model", "base")
+                    cfg_model = json.load(f).get("whisper_model", "auto")
         except Exception:
             pass
-        self.stt_engine = SpeechToTextEngine(model_size=cfg_model if cfg_model in ("tiny", "base", "small", "medium") else "base")
+        valid_models = ("auto", "tiny", "base", "small", "medium", "large", "large-v3")
+        self.stt_engine = SpeechToTextEngine(model_size=cfg_model if cfg_model in valid_models else "auto")
 
     def get_project_file(self, project_id: str) -> Path:
         return DATA_DIR / f"{project_id}.json"
@@ -239,7 +240,7 @@ class ProjectManager:
             "duration": 0.0,
             "ducking_factor": cfg_duck,
             "burn_subtitles": False,
-            "aspect_ratio": "16:9",  # 16:9 or 9:16
+            "aspect_ratio": "original",  # "original", "16:9", or "9:16"
             "watermark_text": "",
             "dialogues": [],
             "waveform": []
@@ -428,7 +429,7 @@ class ProjectManager:
         fallback_voice: str = "piseth"
     ) -> int:
         """Verify synthesized audio clips without redundant FFmpeg spawns on already-verified lines."""
-        from tts_engine import is_valid_audible_audio, synthesize_via_google_khmer_api
+        from tts_engine import is_valid_audible_audio, recover_khmer_speech_sync
         recovered_count = 0
         valid_count = 0
         for idx, d in enumerate(synthesized):
@@ -448,7 +449,7 @@ class ProjectManager:
             txt = (d.get("text_km") or d.get("text", "")).strip()
             v = d.get("voice") or fallback_voice or "piseth"
             fix_out = voice_out_dir / f"line_recovered_{idx:04d}_{os.urandom(3).hex()}.mp3"
-            new_af = synthesize_via_google_khmer_api(txt, v, str(fix_out))
+            new_af = recover_khmer_speech_sync(txt, v, str(fix_out))
             if new_af and is_valid_audible_audio(new_af):
                 d["audio_file"] = new_af
                 d["success"] = True
@@ -526,7 +527,7 @@ class ProjectManager:
         self,
         project_id: str,
         burn_subtitles: bool = False,
-        aspect_ratio: str = "16:9",
+        aspect_ratio: str = "original",
         watermark_text: Optional[str] = None,
         overlay_config: Optional[Dict[str, Any]] = None,
         custom_export_dir: Optional[str] = None
@@ -655,7 +656,7 @@ class ProjectManager:
         mode: str = "drama_dubbing",
         source_lang: str = "auto",
         voice_override: Optional[str] = None,
-        aspect_ratio: str = "16:9",
+        aspect_ratio: str = "original",
         burn_subtitles: bool = False,
         overlay_config: Optional[Dict[str, Any]] = None,
         progress_callback = None,
@@ -760,7 +761,12 @@ class ProjectManager:
         else:
             voice_label = "Piseth (Male Solo)"
 
-        # 3. Speech-to-Text (Auto Transcribe via Faster-Whisper with word-level timestamps)
+        # 3. Speech-to-Text (Sync latest configured whisper_model dynamically without restart)
+        try:
+            from stt_engine import get_configured_whisper_model
+            self.stt_engine.set_model_size(get_configured_whisper_model(self.stt_engine.model_size or "auto"))
+        except Exception:
+            pass
         update_prog(45, f"3/7 AI transcribing dialogue ({voice_label})...", "Transcribing speech...")
         # Use full-fidelity original audio for 100% complete dialogue capture (Zero Dropped Words Guarantee)
         stt_target_audio = str(audio_dest)

@@ -5,6 +5,7 @@ and authentic local drama folder importing.
 """
 import os
 import re
+import ssl
 import sys
 import time
 import json
@@ -18,6 +19,18 @@ import urllib.parse
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Callable, Union
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+_SSL_TOLERANT_CTX = ssl.create_default_context()
+_SSL_TOLERANT_CTX.check_hostname = False
+_SSL_TOLERANT_CTX.verify_mode = ssl.CERT_NONE
+
+
+def _safe_urlopen(req: urllib.request.Request, timeout: float = 8.0):
+    """Open public HTTPS endpoints reliably on client PCs, falling back on local SSL cert chain issues."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except Exception:
+        return urllib.request.urlopen(req, timeout=timeout, context=_SSL_TOLERANT_CTX)
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -33,13 +46,15 @@ import difflib
 import yt_dlp
 from audio_processor import get_ffmpeg_path, get_silent_kwargs
 
-# Ensure root and data directories are both in sys.path with root taking priority
+# Ensure root takes strict precedence over data/ so root hongguo_db always wins on client PCs
 _ROOT_DIR = str(Path(__file__).resolve().parent)
 _DATA_DIR = str(Path(__file__).resolve().parent / "data")
-if _DATA_DIR not in sys.path:
-    sys.path.insert(0, _DATA_DIR)
-if _ROOT_DIR not in sys.path:
-    sys.path.insert(0, _ROOT_DIR)
+if _DATA_DIR in sys.path:
+    sys.path.remove(_DATA_DIR)
+if _ROOT_DIR in sys.path:
+    sys.path.remove(_ROOT_DIR)
+sys.path.insert(0, _DATA_DIR)
+sys.path.insert(0, _ROOT_DIR)
 
 import hongguo_db
 import hongguo_service
@@ -158,6 +173,8 @@ SAFE_YT_VIDEO_FORMAT = (
     "best[vcodec!=none]"
 )
 
+SAFE_GENERIC_VIDEO_FORMAT = SAFE_YT_VIDEO_FORMAT + "/best[height>=240]/best"
+
 
 def _build_yt_dlp_video_opts(
     out_dir: Path,
@@ -165,13 +182,16 @@ def _build_yt_dlp_video_opts(
     ffmpeg_bin: str,
     socket_timeout: int = 20,
     progress_hooks: Optional[List[Any]] = None,
-    use_fallback_clients: bool = False
+    use_fallback_clients: bool = False,
+    stream_url: str = "",
 ) -> Dict[str, Any]:
     """Build yt-dlp options that guarantee a combined video+audio MP4 without audio-only downgrades."""
+    is_yt = any(h in (stream_url or "").lower() for h in ("youtube.com", "youtu.be"))
+    fmt = SAFE_YT_VIDEO_FORMAT if is_yt else SAFE_GENERIC_VIDEO_FORMAT
     opts: Dict[str, Any] = {
         'paths': {'home': str(out_dir), 'temp': str(out_dir)},
         'outtmpl': outtmpl,
-        'format': SAFE_YT_VIDEO_FORMAT,
+        'format': fmt,
         'ffmpeg_location': ffmpeg_bin,
         'merge_output_format': 'mp4',
         'concurrent_fragment_downloads': 16,
@@ -361,7 +381,8 @@ def _download_via_yt_dlp(
             ffmpeg_bin,
             socket_timeout=20 if not use_fb else 30,
             progress_hooks=hooks,
-            use_fallback_clients=use_fb
+            use_fallback_clients=use_fb,
+            stream_url=stream_url,
         )
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -674,17 +695,53 @@ def get_genuine_drama_title(drama: Optional[Dict[str, Any]]) -> str:
     return title.strip()
 
 
+_CN_SEASON_NUMS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _extract_season_marker(title: str) -> Optional[int]:
+    """Extract explicit season/part number (1..10) so Season 2/3 never matches Season 1."""
+    if not title:
+        return None
+    t = str(title).strip()
+    m = re.search(r"第\s*([0-9一二三四五六七八九十]+)\s*[季部]", t)
+    if m:
+        tok = m.group(1)
+        if tok.isdigit():
+            return int(tok)
+        return _CN_SEASON_NUMS.get(tok)
+    m_s = re.search(r"(?:\b|_)S0?([1-9])(?:\b|_)", t, re.IGNORECASE)
+    if m_s:
+        return int(m_s.group(1))
+    if "上部" in t or "上篇" in t:
+        return 1
+    if "下部" in t or "下篇" in t or "续集" in t:
+        return 2
+    t_no_br = re.sub(r"[《》【】（）()\[\]\s]+$", "", t)
+    t_no_br = re.sub(r"全集|完结|高清|1080p|4k", "", t_no_br, flags=re.IGNORECASE).strip()
+    m_trail = re.search(r"[\u4e00-\u9fff]([1-9])$", t_no_br)
+    if m_trail:
+        return int(m_trail.group(1))
+    return None
+
+
 def compute_drama_title_similarity(target_title: str, candidate_title: str) -> float:
     """
     Computes an intelligent, reliable, and noise-resilient similarity score (0.0 to 1.0)
     between target drama and candidate title across platforms (YouTube, Bilibili, VOD).
-    Supports bracketed title extraction, core sequence containment, and multi-drama rejection.
+    Supports bracketed title extraction, season mismatch rejection, and multi-drama rejection.
     """
     if not target_title or not candidate_title:
         return 0.0
 
+    # Strict season guard: reject explicit season mismatches (e.g. Season 3 vs Season 2, or unnumbered vs Season 2)
+    s_target = _extract_season_marker(target_title)
+    s_cand = _extract_season_marker(candidate_title)
+    if s_target != s_cand:
+        if not ({s_target, s_cand} <= {None, 1}):
+            return 0.0
+
     def clean(t):
-        return re.sub(r'[^\w\u4e00-\u9fff]', '', str(t)).strip().lower()
+        return re.sub(r'[^\w\u4e00-\u9fff]', '', str(t).translate(_TRAD_TO_SIMP_MAP)).strip().lower()
 
     n_target = clean(target_title)
     n_cand = clean(candidate_title)
@@ -808,12 +865,54 @@ _DRAMA_ALT_STREAMS_CACHE: Dict[str, Dict[int, List[str]]] = {}
 _DRAMA_MASTER_STREAM_CACHE: Dict[str, str] = {}
 _HONGGUO_VIDS_CACHE: Dict[str, List[str]] = {}
 _HONGGUO_STREAM_URL_CACHE: Dict[str, str] = {}
+_HONGGUO_META_CACHE: Dict[str, Dict[str, Any]] = {}
+_HONGGUO_PROTECTED_SERIES: set = set()
 
 HONGGUO_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     'Referer': 'https://hongguoduanju.com/',
     'Origin': 'https://hongguoduanju.com'
 }
+
+
+def fetch_hongguo_public_metadata(series_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch public title, cover, and episode count from hongguoduanju.com detail metadata."""
+    series_clean = str(series_id or "").replace("hg_", "").strip()
+    if not series_clean.isdigit():
+        return None
+    if series_clean in _HONGGUO_META_CACHE:
+        return _HONGGUO_META_CACHE[series_clean]
+    detail_url = f"https://hongguoduanju.com/detail?series_id={series_clean}"
+    try:
+        req = urllib.request.Request(detail_url, headers=HONGGUO_HEADERS)
+        with _safe_urlopen(req, timeout=6) as res:
+            html = res.read().decode("utf-8", errors="ignore")
+        m = re.search(r"_ROUTER_DATA\s*=\s*(\{.*?\});", html)
+        if not m:
+            return None
+        loader_data = json.loads(m.group(1)).get("loaderData", {})
+        for page_k in ("detail_page", "detail_layout"):
+            page_obj = loader_data.get(page_k, {})
+            if not isinstance(page_obj, dict):
+                continue
+            sd = page_obj.get("seriesDetail") if isinstance(page_obj.get("seriesDetail"), dict) else page_obj
+            s_name = str(sd.get("series_name") or page_obj.get("series_name") or "").strip()
+            if s_name:
+                meta = {
+                    "series_id": series_clean,
+                    "series_name": s_name,
+                    "series_cover": str(sd.get("series_cover") or page_obj.get("series_cover") or "").strip(),
+                    "episode_cnt": int(sd.get("episode_cnt") or page_obj.get("episode_cnt") or 0),
+                    "series_intro": str(sd.get("series_intro") or page_obj.get("series_intro") or "").strip(),
+                    "vid_list": sd.get("vid_list") or page_obj.get("vid_list") or [],
+                }
+                _HONGGUO_META_CACHE[series_clean] = meta
+                if meta["vid_list"]:
+                    _HONGGUO_VIDS_CACHE[series_clean] = meta["vid_list"]
+                return meta
+    except Exception:
+        pass
+    return None
 
 
 def resolve_hongguo_series_vids(series_id: str) -> List[str]:
@@ -826,7 +925,7 @@ def resolve_hongguo_series_vids(series_id: str) -> List[str]:
     detail_url = f"https://hongguoduanju.com/detail?series_id={series_clean}"
     try:
         req = urllib.request.Request(detail_url, headers=HONGGUO_HEADERS)
-        with urllib.request.urlopen(req, timeout=4) as res:
+        with _safe_urlopen(req, timeout=5) as res:
             html = res.read().decode('utf-8', errors='ignore')
         
         # 1. First inspect router data directly on detail page for full official vid_list
@@ -860,7 +959,7 @@ def resolve_hongguo_series_vids(series_id: str) -> List[str]:
             player_url = f"https://hongguoduanju.com/player/{series_clean}/{first_vid}"
             try:
                 req2 = urllib.request.Request(player_url, headers=HONGGUO_HEADERS)
-                with urllib.request.urlopen(req2, timeout=4) as res2:
+                with _safe_urlopen(req2, timeout=5) as res2:
                     html2 = res2.read().decode('utf-8', errors='ignore')
                 m2 = re.search(r'_ROUTER_DATA\s*=\s*(\{.*?\});', html2)
                 if m2:
@@ -881,25 +980,29 @@ def resolve_hongguo_series_vids(series_id: str) -> List[str]:
 
 
 def get_hongguo_episode_real_stream_url(series_id: str, vid: str) -> Optional[str]:
-    """Fetch the authentic ByteDance CDN video stream URL for a given episode, cached for speed."""
+    """Fetch unencrypted stream URL if exposed by Hongguo player, skipping protectedPlayback series."""
     series_clean = str(series_id).replace("hg_", "").strip()
+    if not series_clean or series_clean in _HONGGUO_PROTECTED_SERIES:
+        return None
     cache_k = f"{series_clean}_{vid}"
     if cache_k in _HONGGUO_STREAM_URL_CACHE:
         return _HONGGUO_STREAM_URL_CACHE[cache_k]
     player_url = f"https://hongguoduanju.com/player/{series_clean}/{vid}"
     try:
         req = urllib.request.Request(player_url, headers=HONGGUO_HEADERS)
-        with urllib.request.urlopen(req, timeout=4) as res:
+        with _safe_urlopen(req, timeout=5) as res:
             html = res.read().decode('utf-8', errors='ignore')
         m = re.search(r'_ROUTER_DATA\s*=\s*(\{.*?\});', html)
         if m:
             data = json.loads(m.group(1))
             page_data = data.get("loaderData", {}).get("player_(series_id)/(vid)/page", {})
             v_info = page_data.get("video_player_info", {})
-            main_url = v_info.get("main_url")
+            main_url = v_info.get("main_url") if isinstance(v_info, dict) else None
             if main_url and main_url.startswith("http"):
                 _HONGGUO_STREAM_URL_CACHE[cache_k] = main_url
                 return main_url
+            if "protectedPlayback" in page_data or not v_info:
+                _HONGGUO_PROTECTED_SERIES.add(series_clean)
     except Exception:
         pass
     return None
@@ -947,17 +1050,21 @@ def get_search_queries_for_title(raw_title: str) -> List[str]:
         if clean_no_season:
             add_cand(clean_no_season)
 
-        ch_chars = "".join(re.findall(r'[\u4e00-\u9fff]', clean_no_season))
+        ch_chars = "".join(re.findall(r'[\u4e00-\u9fff0-9]', clean_no_season.translate(_TRAD_TO_SIMP_MAP)))
         if ch_chars:
             add_cand(ch_chars)
-            # Only add prefix if title is exceptionally long (>= 10 characters) and prefix retains at least 8 characters
+            # Add primary punctuation-split clauses (e.g. before '，') for wider VOD recall
+            for part in re.split(r'[，,、：:！!？?]+', clean_no_season):
+                part_clean = "".join(re.findall(r'[\u4e00-\u9fff0-9]', part))
+                if len(part_clean) >= 5:
+                    add_cand(part_clean)
             if len(ch_chars) >= 10:
                 add_cand(ch_chars[:8])
 
     if raw_title.strip() and raw_title.strip() not in candidates:
         add_cand(raw_title.strip())
 
-    return candidates[:5]
+    return candidates[:6]
 
 
 def parse_vod_play_url(play_url_raw: str, api_name: str = "VOD") -> List[Dict[str, Any]]:
@@ -1024,7 +1131,7 @@ def resolve_short_drama_stream_cluster(raw_title: str) -> List[Dict[str, Any]]:
         try:
             url = f"{base_url}?ac=detail&wd={urllib.parse.quote(q)}"
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
+            with _safe_urlopen(req, timeout=7.0) as resp:
                 data = json.loads(resp.read().decode('utf-8', errors='ignore'))
                 items = data.get('list', [])
                 if not items:
@@ -1268,10 +1375,23 @@ def get_drama_episodes(drama: Any, drama_obj: Optional[Dict[str, Any]] = None, r
         except Exception:
             pass
 
-    # 3. Check Super VOD Cluster across 9 high-speed CDNs
+    # 3. Check SQLite verified_mirrors (live VOD sync + AI cache) and Super VOD Cluster across 9 CDNs
     cache_k = raw_title.strip().lower()
     stream_eps = _DRAMA_STREAM_CACHE.get(cache_k, [])
     master_full_url = _DRAMA_MASTER_STREAM_CACHE.get(cache_k, "")
+
+    if not stream_eps and raw_title:
+        try:
+            db_mirror = hongguo_db.get_verified_mirror(drama or raw_title)
+            if db_mirror and db_mirror.get("play_url"):
+                m_eps = parse_vod_play_url(db_mirror["play_url"], db_mirror.get("source", "Mirror HD"))
+                if len(m_eps) > 1:
+                    stream_eps = m_eps
+                    _DRAMA_STREAM_CACHE[cache_k] = m_eps
+                elif len(m_eps) == 1 and not master_full_url:
+                    master_full_url = m_eps[0].get("stream_url", "")
+        except Exception:
+            pass
 
     if not stream_eps and raw_title:
         stream_eps = resolve_short_drama_stream_cluster(raw_title)
@@ -1456,9 +1576,9 @@ def get_drama_episodes(drama: Any, drama_obj: Optional[Dict[str, Any]] = None, r
                 v_url = f"/media/{f_path}"
                 sz_mb = f"{(ep_f.stat().st_size / (1024 * 1024)):.1f}"
 
-        has_stream = bool(is_done or s_url or (sid and vid))
+        has_stream = bool(is_done or s_url)
         ep_status = "Completed" if is_done else ("Ready" if has_stream else "Unavailable")
-        download_target_url = s_url or (f"https://hongguoduanju.com/player/{sid}/{vid}" if (sid and vid) else "")
+        download_target_url = s_url or ""
 
         episodes.append({
             "id": ep_id,
@@ -1478,7 +1598,7 @@ def get_drama_episodes(drama: Any, drama_obj: Optional[Dict[str, Any]] = None, r
             "filepath": f_path,
             "video_url": v_url or s_url,
             "stream_url": str(s_url or ""),
-            "download_url": str(download_target_url or s_url or ""),
+            "download_url": str(download_target_url),
             "master_stream_url": str(master_full_url or ""),
             "is_master_full": bool(master_full_url and not stream_it),
             "source": "Local Storage" if is_done else src,
@@ -1663,6 +1783,8 @@ def download_m3u8_stream_turbo(stream_url: str, dest_file: Path, timeout_sec: in
                 ffmpeg_bin,
                 "-y",
                 "-headers", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\nAccept: */*\r\n",
+                "-allowed_extensions", "ALL",
+                "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
                 "-http_persistent", "1",
                 "-rw_timeout", "15000000",
                 "-reconnect", "1",
@@ -2029,6 +2151,34 @@ def resolve_full_series_master_stream(drama_title: str, total_eps: int = 50, dra
     return None
 
 
+def _detect_audio_silence_midpoints(video_file: Path, ffmpeg_bin: str) -> List[float]:
+    """Scan full drama audio once for quiet pauses so episode cuts avoid mid-sentence chops."""
+    try:
+        cmd = [
+            ffmpeg_bin, "-nostdin", "-hide_banner",
+            "-i", str(video_file),
+            "-vn", "-af", "silencedetect=noise=-32dB:d=0.45",
+            "-f", "null", "-",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=25, **get_silent_kwargs())
+        mids: List[float] = []
+        last_start: Optional[float] = None
+        for line in (res.stderr or "").splitlines():
+            ms = re.search(r"silence_start:\s*([0-9.]+)", line)
+            if ms:
+                last_start = float(ms.group(1))
+                continue
+            me = re.search(r"silence_end:\s*([0-9.]+)", line)
+            if me:
+                end_t = float(me.group(1))
+                mid_t = 0.5 * (last_start + end_t) if last_start is not None else end_t
+                mids.append(mid_t)
+                last_start = None
+        return mids
+    except Exception:
+        return []
+
+
 def slice_full_movie_into_episodes(
     full_movie_file: Path,
     drama_dest_dir: Path,
@@ -2042,7 +2192,8 @@ def slice_full_movie_into_episodes(
 ) -> List[Path]:
     """
     Slice a full drama movie file into individual EP_01.mp4, EP_02.mp4... files
-    in strict sequential batches of 5 episodes using ultra-fast lossless FFmpeg stream copy (-c copy).
+    in strict sequential batches of 5 episodes using lossless FFmpeg stream copy (-c copy),
+    snapping cut points to natural silence pauses near target episode intervals.
     """
     if not full_movie_file.exists() or total_episodes <= 0:
         return []
@@ -2069,6 +2220,19 @@ def slice_full_movie_into_episodes(
         duration_sec = total_episodes * 120.0
 
     ep_duration = duration_sec / total_episodes
+    silence_mids = _detect_audio_silence_midpoints(full_movie_file, ffmpeg_bin) if total_episodes > 1 else []
+    snap_window = min(12.0, max(3.0, ep_duration * 0.25))
+    boundaries: List[float] = [0.0]
+    for i in range(1, total_episodes):
+        nom = i * ep_duration
+        prev_b = boundaries[-1]
+        best_b = nom
+        if silence_mids:
+            cands = [t for t in silence_mids if abs(t - nom) <= snap_window and t > prev_b + 5.0]
+            if cands:
+                best_b = min(cands, key=lambda t: abs(t - nom))
+        boundaries.append(min(duration_sec - 1.0, max(prev_b + 5.0, best_b)))
+    boundaries.append(duration_sec)
     created_files = []
 
     ep_numbers = list(range(1, total_episodes + 1))
@@ -2101,7 +2265,8 @@ def slice_full_movie_into_episodes(
             elif ep_dest.exists():
                 ep_dest.unlink(missing_ok=True)
 
-            start_t = (ep_num - 1) * ep_duration
+            start_t = boundaries[ep_num - 1] if ep_num <= len(boundaries) - 1 else (ep_num - 1) * ep_duration
+            slice_dur = max(2.0, (boundaries[ep_num] - start_t) if ep_num < len(boundaries) else ep_duration)
             isolated_slice = get_safe_isolated_temp(ep_dest)
             isolated_slice.mkdir(parents=True, exist_ok=True)
             temp_slice_file = isolated_slice / f"EP_{ep_num:02d}.mp4"
@@ -2109,7 +2274,7 @@ def slice_full_movie_into_episodes(
                 ffmpeg_bin,
                 "-y",
                 "-ss", f"{start_t:.2f}",
-                "-t", f"{ep_duration:.2f}",
+                "-t", f"{slice_dur:.2f}",
                 "-i", str(full_movie_file),
                 "-c", "copy",
                 "-movflags", "+faststart",
@@ -2122,7 +2287,7 @@ def slice_full_movie_into_episodes(
                         ffmpeg_bin,
                         "-y",
                         "-ss", f"{start_t:.2f}",
-                        "-t", f"{ep_duration:.2f}",
+                        "-t", f"{slice_dur:.2f}",
                         "-i", str(full_movie_file),
                         "-c:v", "libx264",
                         "-preset", "ultrafast",
@@ -2659,35 +2824,53 @@ class DramaDownloadManager:
                     hg_meta = hongguo_service.fetch_series_episodes(series_id)
                     if hg_meta:
                         t_name = hg_meta.get("title") or f"Hongguo Drama #{series_id}"
-                        matched_drama = {
-                            "id": f"hg_{series_id}",
-                            "series_id": series_id,
-                            "title": f"《{t_name}》",
-                            "title_cn": f"《{t_name}》",
-                            "title_kh": f"រឿងភាគ {t_name}",
-                            "platform": "Hongguo",
-                            "platform_id": "hongguo",
-                            "total_episodes": hg_meta.get("total", 0),
-                            "category": "Hongguo VIP Drama",
-                            "category_id": "urban",
-                            "rating": "9.9",
-                            "poster": hg_meta.get("cover") or "static/hongguo_logo.png",
-                            "description": f"Hongguo Drama #{series_id} (Full HD 1080p).",
-                            "tags": ["Hongguo VIP", "1080p Full HD", "ByteDance"]
-                        }
+                        matched_drama = hongguo_db.upsert_hongguo_drama_from_metadata(
+                            series_id=series_id,
+                            title_cn=t_name,
+                            total_episodes=hg_meta.get("total", 80),
+                            poster=hg_meta.get("cover") or "static/hongguo_logo.png",
+                            description=f"Hongguo Drama #{series_id} (Full HD 1080p).",
+                        )
                         dramas = [matched_drama]
+
+                if not dramas and series_id:
+                    pub_meta = fetch_hongguo_public_metadata(series_id)
+                    if pub_meta and pub_meta.get("series_name"):
+                        matched_drama = hongguo_db.upsert_hongguo_drama_from_metadata(
+                            series_id=series_id,
+                            title_cn=pub_meta["series_name"],
+                            total_episodes=pub_meta.get("episode_cnt") or 80,
+                            poster=pub_meta.get("series_cover") or "",
+                            description=pub_meta.get("series_intro") or "",
+                        )
+                        dramas = [matched_drama]
+                        self.add_log(f"✔ Resolved Hongguo public title: 《{pub_meta['series_name']}》 ({matched_drama.get('total_episodes')} EPs). Checking playable CDN mirrors...")
 
                 if dramas:
                     matched_drama = dramas[0]
+                    if series_id and not matched_drama.get("series_id"):
+                        matched_drama["series_id"] = series_id
                     self.current_drama = matched_drama
-                    self.episodes = get_drama_episodes(matched_drama)
-                    self.stats = {"total": len(self.episodes), "selected": len(self.episodes), "completed": 0, "failed": 0, "locked": 0, "progress_percent": 0}
-                    self.add_log(f"Analysis complete: '{matched_drama['title']}' ({len(self.episodes)} episodes in Hongguo Catalog).")
-                    return {"success": True, "drama": matched_drama, "episodes": self.episodes, "stats": self.stats}
+                    self.episodes = get_drama_episodes(matched_drama, resolve_streams=True)
+                    playable_cnt = sum(1 for e in self.episodes if e.get("stream_url") or e.get("status") == "Completed")
+                    matched_drama["is_playable"] = playable_cnt > 0
+                    self.stats = {
+                        "total": len(self.episodes),
+                        "selected": playable_cnt if playable_cnt > 0 else len(self.episodes),
+                        "completed": 0,
+                        "failed": 0,
+                        "locked": len(self.episodes) - playable_cnt if playable_cnt < len(self.episodes) else 0,
+                        "progress_percent": 0,
+                    }
+                    if playable_cnt > 0:
+                        self.add_log(f"✔ Analysis complete: '{matched_drama['title']}' — {playable_cnt}/{len(self.episodes)} episodes ready from verified mirror.")
+                    else:
+                        self.add_log(f"⚠ '{matched_drama['title']}' uses Hongguo protectedPlayback and has no external VOD mirror yet.")
+                    return {"success": True, "drama": matched_drama, "episodes": self.episodes, "stats": self.stats, "playable_count": playable_cnt}
 
             # Case B: Any other online video link (Douyin, TikTok, YouTube, Bilibili, Kuaishou, CDN direct MP4)
             try:
-                self.add_log(f"Extracting live video stream info with yt-dlp...")
+                self.add_log("Extracting live video stream info with yt-dlp...")
                 ydl_opts = {
                     'quiet': True,
                     'no_warnings': True,
@@ -3807,7 +3990,7 @@ class DramaDownloadManager:
                         effective_master_url = resolve_full_series_master_stream(clean_d_name, total_eps=total, drama_obj=self.current_drama)
 
                     if effective_master_url:
-                        self.add_log(f"⚡ Downloading Full Drama Series Master Stream for lossless episode extraction...")
+                        self.add_log("⚡ Downloading Full Drama Series Master Stream for lossless episode extraction...")
 
                         first_rec_batch = [ep for ep in selected_eps if ep.get("status") != "Completed"][:5]
                         with self._lock:

@@ -239,7 +239,6 @@ _user_requested_exit = False
 
 def is_window_zoomed():
     """Check if the native window is currently maximized."""
-    global _main_window
     if not _main_window:
         return False
 
@@ -293,7 +292,6 @@ class NativeWindowApi:
         self._is_maximized = False
 
     def minimize_window(self):
-        global _main_window
         if _main_window:
             try:
                 _main_window.minimize()
@@ -301,7 +299,6 @@ class NativeWindowApi:
                 pass
 
     def maximize_window(self):
-        global _main_window
         if _main_window:
             try:
                 was_zoomed = is_window_zoomed() or self._is_maximized
@@ -326,7 +323,6 @@ class NativeWindowApi:
         return is_window_zoomed() or self._is_maximized
 
     def toggle_fullscreen(self):
-        global _main_window
         if _main_window:
             try:
                 _main_window.toggle_fullscreen()
@@ -334,7 +330,6 @@ class NativeWindowApi:
                 pass
 
     def force_maximize(self):
-        global _main_window
         if _main_window:
             try:
                 _main_window.maximize()
@@ -343,7 +338,7 @@ class NativeWindowApi:
                 pass
 
     def close_window(self):
-        global _main_window, _user_requested_exit
+        global _user_requested_exit
         _user_requested_exit = True
         if _main_window:
             try:

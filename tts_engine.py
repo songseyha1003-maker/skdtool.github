@@ -129,11 +129,7 @@ def apply_speechgen_studio_mastering(input_path: str, output_path: Optional[str]
     try:
         res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, **get_silent_kwargs())
         if res.returncode == 0 and tmp_p.exists() and tmp_p.stat().st_size > 200:
-            if out_p == in_p:
-                in_p.unlink(missing_ok=True)
-                tmp_p.rename(out_p)
-            else:
-                tmp_p.replace(out_p)
+            tmp_p.replace(out_p)
             return str(out_p)
     except Exception as e:
         print(f"SpeechGen studio mastering note: {e}")
@@ -357,13 +353,13 @@ def synthesize_via_google_khmer_api(
         if not raw_combined.exists() or raw_combined.stat().st_size < 250:
             return None
 
-        # Apply voice-specific acoustic model mastering:
+        # Apply voice-specific acoustic model mastering (sample-rate independent):
         if is_sreymom:
-            # Female voice: gentle pitch up (+5%), sweet high-mid clarity, broadcast leveling
-            af_chain = "asetrate=24000*1.05,aresample=48000,equalizer=f=3500:t=q:w=1.5:g=3.0,equalizer=f=250:t=q:w=1.2:g=-1.5,loudnorm=I=-16:TP=-1.5:LRA=11"
+            # Female voice: clean high-mid presence, 48kHz broadcast leveling
+            af_chain = "aresample=48000,equalizer=f=3500:t=q:w=1.5:g=2.5,equalizer=f=250:t=q:w=1.2:g=-1.5,loudnorm=I=-16:TP=-1.5:LRA=11"
         else:
-            # Piseth male voice: deep chest resonance (-8%), warmth and clarity, authoritative recap tone
-            af_chain = "asetrate=24000*0.92,aresample=48000,equalizer=f=180:t=q:w=1.2:g=3.5,equalizer=f=3200:t=q:w=1.5:g=1.2,loudnorm=I=-16:TP=-1.5:LRA=11"
+            # Piseth male voice: formant-shifted male pitch (~145 Hz) via rubberband, chest warmth & clarity
+            af_chain = "rubberband=pitch=0.68:formant=shifted,aresample=48000,equalizer=f=160:t=q:w=1.2:g=3.0,equalizer=f=3000:t=q:w=1.5:g=1.2,loudnorm=I=-16:TP=-1.5:LRA=11"
 
         cmd_master = [
             ffmpeg_exe, "-nostdin", "-y", "-i", str(raw_combined),
@@ -634,10 +630,12 @@ def prepare_khmer_phonetic_for_speech(text: str) -> str:
 
     # 3. Clean up excessive whitespace and ensure proper punctuation attachment
     res = re.sub(r'(?:\?+[!！]+|[!！]+\?+)', '?!', res)
+    res = re.sub(r'[,，、]+\s*([។!?])', r'\1', res)
     res = re.sub(r'\s+([។!?,])', r'\1', res)
     res = re.sub(r'[ \t]{2,}', ' ', res).strip()
 
-    # Ensure sentence ends with natural punctuation if missing
+    # Ensure sentence ends with natural punctuation if missing (strip trailing comma first)
+    res = re.sub(r'[,，、;；:：]+$', '', res).strip()
     if res and res[-1] not in ('។', '!', '?', '？', '！', '…', '.'):
         res += '។'
 
@@ -667,6 +665,32 @@ def calculate_optimal_tts_rate(text_km: str, target_window_sec: float) -> int:
     return min(30, max(0, needed_rate))
 
 
+def _prepare_edge_tts_candidates(cleaned_text: str) -> Tuple[str, str]:
+    """
+    Normalize Khmer text for Microsoft Edge-TTS (km-KH-PisethNeural / km-KH-SreymomNeural):
+    - Strips zero-width characters (\u200b) that Edge-TTS rejects with NoAudioReceived.
+    - Converts ASCII '.' and '!' / '！' into Khmer Khan ('។') which Edge-TTS accepts reliably.
+    - Returns (khan_text, no_punct_text) for resilient clean-space fallback without ZWSP.
+    """
+    base = re.sub(r'[\u200b\u200c\u200d\ufeff]', '', str(cleaned_text or '')).strip()
+    if not base:
+        return "", ""
+
+    # Replace combined ?! / !? and ASCII ./! with Khmer Khan '។' (preserving '?' which Edge-TTS handles)
+    khan = re.sub(r'[!?？！]*[!！]+[!?？！]*', '។ ', base)
+    khan = re.sub(r'(?<!\d)\.(?!\d)', '។ ', khan)
+    khan = re.sub(r'[,;៖…]+', ' ', khan)
+    khan = re.sub(r'\s*([។?])\s*', r'\1 ', khan)
+    khan = re.sub(r'។(?:\s*។)+', '។', khan)
+    khan = re.sub(r'\s{2,}', ' ', khan).strip()
+    if khan and khan[-1] not in ('។', '?', '？'):
+        khan += '។'
+
+    no_punct = re.sub(r'[។!?？！.,;៖…]+', ' ', base)
+    no_punct = re.sub(r'\s{2,}', ' ', no_punct).strip() or khan
+    return khan or base, no_punct
+
+
 async def synthesize_khmer_speech(
     text: str,
     voice: str = "piseth",
@@ -680,7 +704,7 @@ async def synthesize_khmer_speech(
     """
     Synthesize Khmer text into speech using Piseth or Sreymom voice.
     1. Checks if official SpeechGen.io API credentials are configured -> downloads direct authentic SpeechGen MP3.
-    2. Otherwise uses high-fidelity Edge-TTS neural engine with smart ZWSP retry & instant Google Khmer failover.
+    2. Otherwise uses high-fidelity Edge-TTS neural engine with Khmer Khan ('។') normalization & Google Khmer failover.
     Returns the path to the generated MP3 file.
     """
     if not text or not text.strip():
@@ -783,35 +807,44 @@ async def synthesize_khmer_speech(
             return str(final_output)
         return None
 
-    # 2. High-Fidelity Edge-TTS Neural Engine with fast smart retry:
-    # Attempt 1: Full requested rate/pitch. Attempt 2 (if rejected): ZWSP-normalized Khmer + default prosody.
-    last_err = None
-    try:
-        communicate = edge_tts.Communicate(
-            text=cleaned_text,
-            voice=voice_id,
-            rate=rate_str,
-            pitch=pitch_str
-        )
-        await asyncio.wait_for(communicate.save(str(final_output)), timeout=9.0)
-        done_path = _finalize_edge_output() if skip_mastering else await asyncio.to_thread(_finalize_edge_output)
-        if done_path:
-            return done_path
-    except Exception as e:
-        last_err = e
+    # 2. High-Fidelity Edge-TTS Neural Engine with Khmer Khan ('។') Normalization:
+    # Edge-TTS rejects ASCII '.', '!', and '\u200b' (NoAudioReceived), while accepting Khmer '។' and clean spaces.
+    import random
+    khan_text, no_punct_text = _prepare_edge_tts_candidates(cleaned_text)
 
-    # Attempt 2: Normalize Khmer spacing to ZWSP and reset rate/pitch (resolves Edge-TTS NoAudioReceived quirks)
-    if not _has_output_bytes():
+    raw_attempts: List[Tuple[str, str, str]] = [
+        (khan_text, rate_str, pitch_str),
+        (khan_text, "+0%", "+0Hz"),
+        (no_punct_text, "+0%", "+0Hz"),
+        (khan_text, "+0%", "+0Hz"),
+    ]
+    # Deduplicate consecutive identical attempts while keeping a final transient retry on khan_text
+    edge_attempts: List[Tuple[str, str, str]] = []
+    for item in raw_attempts:
+        if not item[0]:
+            continue
+        if not edge_attempts or edge_attempts[-1] != item:
+            edge_attempts.append(item)
+
+    last_err = None
+    for att_idx, (t_in, r_in, p_in) in enumerate(edge_attempts):
         try:
-            zwsp_text = re.sub(r'(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])', '\u200b', cleaned_text)
-            zwsp_text = re.sub(r'[!?។,]+', ' ', zwsp_text).strip() or cleaned_text
-            communicate = edge_tts.Communicate(text=zwsp_text, voice=voice_id)
-            await asyncio.wait_for(communicate.save(str(final_output)), timeout=9.0)
+            if final_output.exists():
+                final_output.unlink(missing_ok=True)
+            comm_kwargs: Dict[str, Any] = {"text": t_in, "voice": voice_id}
+            if r_in != "+0%":
+                comm_kwargs["rate"] = r_in
+            if p_in != "+0Hz":
+                comm_kwargs["pitch"] = p_in
+            communicate = edge_tts.Communicate(**comm_kwargs)
+            await asyncio.wait_for(communicate.save(str(final_output)), timeout=12.0)
             done_path = _finalize_edge_output() if skip_mastering else await asyncio.to_thread(_finalize_edge_output)
             if done_path:
                 return done_path
-        except Exception as e2:
-            last_err = e2
+        except Exception as e:
+            last_err = e
+        if att_idx < len(edge_attempts) - 1:
+            await asyncio.sleep(0.15 + random.uniform(0.05, 0.2) * (att_idx + 1))
 
     # 3. Resilient Tier 2: Instant Google Khmer Neural Failover with Voice Persona Mastering
     print(f"Notice: Edge-TTS synthesis timed out or failed ({last_err}). Engaging Google Khmer Neural Speech Failover for '{cleaned_text[:30]}'...")
@@ -836,6 +869,56 @@ async def synthesize_khmer_speech(
         final_output.unlink(missing_ok=True)
 
     raise RuntimeError(f"Voice synthesis failed to produce audible audio for: {cleaned_text[:30]}")
+
+
+def recover_khmer_speech_sync(text: str, voice: str = "piseth", output_path: str = "") -> Optional[str]:
+    """
+    Synchronous recovery helper that retries authentic Edge-TTS Piseth/Sreymom first
+    before falling back to Google Khmer voice mastering.
+    Safe to call from both synchronous threads and inside an active asyncio event loop.
+    """
+    clean_txt = (text or "").strip()
+    if not clean_txt:
+        return None
+
+    async def _run_synth():
+        return await synthesize_khmer_speech(
+            text=clean_txt,
+            voice=voice,
+            rate_percent=0,
+            pitch_hz=0,
+            output_path=output_path or None,
+            use_cache=False,
+            emotion=None,
+            skip_mastering=False
+        )
+
+    try:
+        try:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            in_running_loop = False
+
+        if in_running_loop:
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                res = pool.submit(lambda: asyncio.run(_run_synth())).result(timeout=60)
+        else:
+            res = asyncio.run(_run_synth())
+
+        if res and is_valid_audible_audio(res):
+            return res
+    except Exception as e:
+        print(f"Edge-TTS sync recovery note: {e}")
+
+    try:
+        g_res = synthesize_via_google_khmer_api(clean_txt, voice, output_path)
+        if g_res and is_valid_audible_audio(g_res):
+            return g_res
+    except Exception:
+        pass
+    return None
 
 
 def trim_and_fit_voice_audio(
@@ -937,7 +1020,8 @@ async def batch_synthesize(
     """
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    semaphore = asyncio.Semaphore(10)
+    # Cap concurrent Edge-TTS WebSockets to prevent Microsoft throttling / NoAudioReceived bursts
+    semaphore = asyncio.Semaphore(5)
 
     total_items = len(dialogue_items)
     completed_count = 0
@@ -961,8 +1045,9 @@ async def batch_synthesize(
             else:
                 avail_dur = max(mouth_dur + 0.8, 2.5)
 
-            dyn_rate = calculate_optimal_tts_rate(text, avail_dur)
-            rate = max(int(item.get("rate_percent", 0)), dyn_rate)
+            # Keep Edge-TTS prosody natural (+0%) so Bing TTS never rejects SSML rate changes;
+            # trim_and_fit_voice_audio handles lip-sync speed fitting cleanly in 1 FFmpeg atempo pass.
+            rate = int(item.get("rate_percent", 0))
             pitch = 0
 
             line_audio_path = out_path / f"line_{index:04d}_{item_id}.mp3"
@@ -980,7 +1065,7 @@ async def batch_synthesize(
                         rate_percent=rate,
                         pitch_hz=pitch,
                         output_path=str(line_audio_path),
-                        emotion=emotion,
+                        emotion=None,
                         skip_mastering=True
                     )
 
@@ -1004,17 +1089,19 @@ async def batch_synthesize(
                         True
                     )
 
-                # If synthesized clip turned out silent/corrupted, recover immediately via Google Khmer failover
+                # If synthesized clip turned out silent/corrupted, retry authentic Edge-TTS first before Google failover
                 if final_dur <= 0.05:
-                    print(f"Notice: Line {index} yielded non-audible speech. Running direct Google Khmer voice failover...")
-                    direct_g = await asyncio.to_thread(synthesize_via_google_khmer_api, text, voice, str(line_audio_path))
-                    if direct_g and await asyncio.to_thread(is_valid_audible_audio, direct_g):
-                        audio_file = direct_g
-                    else:
-                        affirmative = "បាទ" if get_voice_id(voice) == VOICES["piseth"]["id"] else "ចាស"
-                        emergency_g = await asyncio.to_thread(synthesize_via_google_khmer_api, affirmative, voice, str(line_audio_path))
-                        if emergency_g:
-                            audio_file = emergency_g
+                    print(f"Notice: Line {index} yielded non-audible speech. Retrying authentic voice synthesis...")
+                    audio_file = await synthesize_khmer_speech(
+                        text=text,
+                        voice=voice,
+                        rate_percent=0,
+                        pitch_hz=0,
+                        output_path=str(line_audio_path),
+                        use_cache=False,
+                        emotion=None,
+                        skip_mastering=False
+                    )
                     final_dur = await asyncio.to_thread(trim_and_fit_voice_audio, audio_file, avail_dur, True)
 
                 item_copy = dict(item)

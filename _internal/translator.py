@@ -31,10 +31,25 @@ except ImportError:
     GENAI_AVAILABLE = False
 
 try:
-    from nisay_translate import get_nisay_api_key, translate_khmer
+    from nisay_translate import (
+        get_nisay_api_key,
+        translate_khmer,
+        is_nisay_circuit_open,
+        is_ai_key_bad,
+        mark_ai_key_bad,
+        is_ai_pool_bad,
+        mark_ai_pool_bad,
+        get_pool_signature,
+    )
     NISAY_TRANSLATE_AVAILABLE = True
 except ImportError:
     NISAY_TRANSLATE_AVAILABLE = False
+    def is_nisay_circuit_open(key=None): return False
+    def is_ai_key_bad(provider, key): return False
+    def mark_ai_key_bad(provider, key, ttl_sec=1800.0, reason=""): pass
+    def is_ai_pool_bad(provider, pool_sig): return False
+    def mark_ai_pool_bad(provider, pool_sig, ttl_sec=1800.0, reason=""): pass
+    def get_pool_signature(keys): return ""
 
 
 DRAMA_PROMPT_SYSTEM = """You are a master Cambodian film dubbing scriptwriter and voice director specializing in Asian TV dramas (Chinese, Korean, Thai).
@@ -155,6 +170,20 @@ STRICT SINGLE VOICE DUBBING RULES (សំឡេងទោលតែមួយគត
    {"id": int, "start": float, "end": float, "text_original": str, "text_km": str, "speaker": "{VOICE}", "voice": "{VOICE}", "rate_percent": 0, "pitch_hz": 0}
 """
 
+CHINESE_OCR_TYPO_NORM = [
+    (r'李[沐幕木][謙谦千]', '李沐谦'),
+    (r'林[早曹][早曹]', '林早早'),
+    (r'沈曼[琳玲]|沈蔓[琳玲]', '沈曼琳'),
+    (r'滿臨|满临|滿靈|满灵', '曼玲'),
+    (r'張柔哥|張潮哥|张潮哥|林森哥|張宗哥|张宗哥', '张潮哥'),
+    (r'禮幕前|礼幕前|李幕千', '李慕千'),
+    (r'話可不能亂說|话可不能乱说', '别乱说话'),
+    (r'沒關係|没关系', '没关系'),
+    (r'在哪[裡里]|在哪里', '在哪里'),
+    (r'你在[幹干]什麼|你在[幹干]什么', '你在干什么'),
+]
+
+
 # Pre-normalization: normalize Chinese drama slang, spoken colloquialisms, and common whisper misrecognitions
 CHINESE_DRAMA_PRE_NORM = [
     (r'看你臉[上]?寫著白[痴癡]|看你脸[上]?写着白[痴痴]', '看你脸上写着白痴'),
@@ -183,22 +212,22 @@ CHINESE_DRAMA_PRE_NORM = [
     (r'林柱莉|林嫂嫂', '林嫂嫂'),
     (r'報告室|报告室', '报案室'),
     (r'曹早', '曹早'),
-    (r'放肆', '放肆！'),
-    (r'住手', '住手！'),
-    (r'救命', '救命！'),
-    (r'閉嘴|闭嘴', '闭嘴！'),
-    (r'滾|滚', '滚！'),
-    (r'別碰我|别碰我', '别碰我！'),
-    (r'放開我|放开我', '放开我！'),
-    (r'少廢話|少废话', '少废话！'),
-    (r'站住', '站住！'),
-    (r'你敢', '你敢！'),
-    (r'誰啊|谁啊', '谁啊！'),
+    (r'^放肆[!！。]?$', '放肆！'),
+    (r'^住手[!！。]?$', '住手！'),
+    (r'^救命[!！。]?$', '救命！'),
+    (r'^(?:閉嘴|闭嘴)[!！。]?$', '闭嘴！'),
+    (r'^(?:滾|滚)[!！。]?$', '滚！'),
+    (r'^(?:別碰我|别碰我)(?=[!！。，,\s]|$)', '别碰我！'),
+    (r'^(?:放開我|放开我)(?=[!！。，,\s]|$)', '放开我！'),
+    (r'^(?:少廢話|少废话)(?=[!！。，,\s]|$)', '少废话！'),
+    (r'^(?:站住)[!！。]?$', '站住！'),
+    (r'^(?:你敢)[!！。]?$', '你敢！'),
+    (r'^(?:誰啊|谁啊)[!！。]?$', '谁啊！'),
     (r'你在[幹干]什麼|你在[幹干]什么|[幹干]什麼|[幹干]什么', '干什么'),
     (r'在哪[裡里]|在哪里', '在哪里'),
-    (r'快[點点]|快点', '快点！'),
-    (r'等等我', '等我！'),
-    (r'送什麼|送什么', '送什么！'),
+    (r'^(?:快[點点]|快点)[!！。]?$', '快点！'),
+    (r'^(?:等等我)[!！。]?$', '等我！'),
+    (r'^(?:送什麼|送什么)[!！。？?]?$', '送什么？'),
     (r'禮幕前|礼幕前|李幕千', '李慕千'),
     (r'伯儿|伯兒', '伯父'),
     # Drama idioms and slang pre-normalization
@@ -308,7 +337,7 @@ KHMER_DUBBING_POST_CLEANUP = [
     (r'គភ៌នាគ|ទារកនាគ', 'កូននាគរាជ'),
     (r'(?:ធ្វើ\s*)?តេស្ត\s*(?:ឌីអិនអេ|DNA)\s*(?:ប៉ាប៉ា|ឪពុក|ម្តាយ)?(?!\s*ពិនិត្យ)', 'ធ្វើតេស្ត DNA ពិនិត្យឈាមជ័រឪពុកកូន'),
     (r'(?:ហ៊ាន\s*)?(?:សាកល្បង\s*)?មាន\s*ស្នេហា\s*ជាមួយ\s*ប្រុស\s*ផ្សេង|ម៉េចក៏ហ៊ានជេរខ្ញុំ', 'ហ៊ានលួចក្បត់ចិត្តមានប្រុសថ្មីផង?!'),
-    (r'(?:ធ្វើ\s*សកម្មភាព\s*)?បោក\s*ខ្ញុំ(?:ក្បត់)?', 'លួចក្បត់ចិត្តមានប្រុសថ្មី'),
+    (r'(?:ធ្វើ\s*សកម្មភាព\s*)?បោក\s*ខ្ញុំ\s*ក្បត់', 'លួចក្បត់ចិត្តមានប្រុសថ្មី'),
     (r'ស្ត្រី(?:នោះ)?ជាស្ត្រីគំនិតអាក្រក់|ស្ត្រីគំនិតអាក្រក់', 'មីស្រីម្នាក់នោះជាស្រីពុតត្បុតពិសពុល'),
     (r'គាត់ជា\s*មនុស្ស\s*ល្ងង់\s*ខ្លៅ|មនុស្ស\s*បោកប្រាស់\s*ដ៏\s*ធំ|បុរស\s*បោកប្រាស់\s*ដ៏\s*ធំ', 'គាត់ជាអាប្រុសសាវា'),
     (r'ម្ចាស់ស្រី(?:ដែលបំផ្លាញអាពាហ៍ពិពាហ៍)?|ម្ចាស់ស្រីដែលបំផ្លាញគ្រួសារ', 'ស្រីកំណាន់'),
@@ -423,7 +452,7 @@ KHMER_DUBBING_POST_CLEANUP = [
     (r'ស្វែងរក(?:ការ|សេចក្តី)?ស្លាប់', 'ចង់ងាប់'),
     (r'តើអ្នកចង់ស្លាប់ទេ\??', 'ឯងចង់ងាប់មែនទេ?!'),
     (r'ឆ្កួតហើយ\??', 'ឯងឆ្កួតហើយមែនទេ?!'),
-    (r'អ្នកកុហក', 'ឯងកុហក!'),
+    (r'អ្នកកុហក(?![\u1780-\u17ff])', 'ឯងកុហក!'),
     (r'អ្នកបោកប្រាស់', 'អាមនុស្សបោកប្រាស់!'),
 
     # 5. Commands & Quick Action
@@ -433,18 +462,19 @@ KHMER_DUBBING_POST_CLEANUP = [
     (r'ទុកឱ្យខ្ញុំទៅ', 'លែងខ្ញុំភ្លាម!'),
     (r'ជួយសង្គ្រោះជីវិត', 'ជួយផង! ជួយខ្ញុំផង!'),
     (r'កុំមកលើសពីនេះ', 'កុំចូលមក!'),
-    (r'ឈប់\s*!', 'ឈប់ភ្លាម!'),
-    (r'ប្រយ័ត្ន\s*!', 'ប្រយ័ត្នខ្លួន!'),
+    (r'(?<!កុំ)ឈប់\s*!', 'ឈប់ភ្លាម!'),
+    (r'(?<!មិន)ប្រយ័ត្ន\s*!', 'ប្រយ័ត្នខ្លួន!'),
     (r'សន្មត\s*!', 'ឈ្លើយណាស់!'),
     (r'មនុស្សចម្លែក', 'មនុស្សប្លែកមុខ'),
     (r'ប្រពន្ធ​ថៅកែ', 'ថៅកែស្រី'),
     (r'គ្រាន់​តែ​យក​គាត់​ទៅ', 'នាំខ្លួនចេញទៅភ្លាម'),
-    (r'មិនអាចទៅរួច', 'មិនអាចទៅរួចទេ'),
+    (r'មិនអាចទៅរួច(?!\s*(?:ទេ|ឡើយ|សោះ))', 'មិនអាចទៅរួចទេ'),
     (r'និយាយសមហេតុសមផល', 'និយាយផ្តេសផ្តាស'),
-    (r'បិទមាត់', 'បិទមាត់ភ្លាម!'),
-    (r'ទៅឆ្ងាយ', 'ចេញឱ្យឆ្ងាយភ្លាម!'),
-    (r'កុំបារម្ភ', 'កុំភ័យអី'),
-    (r'កុំខ្លាច', 'កុំខ្លាចអី'),
+    (r'បិទមាត់របស់អ្នក', 'បិទមាត់ឯងភ្លាម!'),
+    (r'បិទមាត់(?!\s*(?:ភ្លាម|ឯង|របស់|ទៅ|ឱ្យ))', 'បិទមាត់ភ្លាម!'),
+    (r'(?<!ចេញ)(?<!មិនអាច)ទៅឆ្ងាយ(?!\s*ពី)', 'ចេញឱ្យឆ្ងាយភ្លាម!'),
+    (r'កុំបារម្ភ(?!\s*(?:អី|ទេ|សោះ|ឡើយ))', 'កុំភ័យអី'),
+    (r'កុំខ្លាច(?!\s*(?:អី|អ្វី|គេ|គាត់|វា|ខ្ញុំ|ឯង|អ្នក|លោក|នាង|សោះ|ឡើយ))', 'កុំខ្លាចអី'),
     (r'តើអ្នកអាចជួយខ្ញុំបានទេ', 'ជួយខ្ញុំបន្តិចបានទេ'),
 
     # 6. Naturalizing Mechanical Google-Translate Pronouns & Robotic Phrasing
@@ -507,7 +537,7 @@ KHMER_DUBBING_POST_CLEANUP = [
     (r'ឆ្កែកញ្ជះ(?:របស់)?គេ', 'អាឆ្កែកញ្ជះកំភួន!'),
     (r'ស្រាគារវៈមិនផឹក(?:ចង់)?ផឹកស្រាពិន័យ', 'ឱ្យកិត្តិយសមិនយក ចង់ភ្លក់ទោសទណ្ឌ!'),
     (r'មានភ្នែកមិនស្គាល់ភ្នំថៃ', 'មានភ្នែកមើលមិនស្គាល់កំពូលអ្នកខ្លាំង!'),
-    (r'វាយឱ្យខ្ញុំ|វាយវាឱ្យខ្ញុំ', 'នាំគ្នាព្រួតវាយវាភ្លាម!'),
+    (r'វាយវាឱ្យខ្ញុំ|វាយឱ្យខ្ញុំ', 'នាំគ្នាព្រួតវាយវាភ្លាម!'),
     (r'កាត់ផ្តាច់ទំនាក់ទំនង', 'កាត់កាលចោលឈប់រាប់អាន!'),
     (r'ម្តាយក្មេកអាក្រក់|ម្តាយក្មេកកាច', 'ម្តាយក្មេកពិសពុល'),
     (r'មនុស្សប្រុសកូនម៉ែ', 'កូនប្រុសពឹងម៉ែ'),
@@ -517,7 +547,7 @@ KHMER_DUBBING_POST_CLEANUP = [
     (r'ដេញតាមប្រពន្ធកន្លែងបូជាសព', 'សុំក្តីមេត្តាតាមលួងប្រពន្ធ'),
     (r'ធ្វើពុតឱ្យឡានបុក', 'រៀបកលល្បិចទារលុយ'),
     (r'ពាក់មួកឱ្យគេ', 'ទម្លាក់កំហុសលើអ្នកដទៃ'),
-    (r'រកកំហុស|មករកកំហុស', 'មករករឿង!'),
+    (r'មករកកំហុស|រកកំហុស', 'មករករឿង!'),
     (r'ស្រីកញ្ជ្រោង', 'មេស្រីកញ្ជ្រោងល្បិចកល'),
     (r'មិនដឹងល្អអាក្រក់', 'មនុស្សមិនដឹងខុសត្រូវ'),
     (r'មិនស្គាល់សេចក្តីស្លាប់', 'មិនស្គាល់ងាប់រស់ទេ!'),
@@ -583,6 +613,104 @@ def load_drama_dictionary() -> Dict[str, str]:
     return {}
 
 
+def _polish_drama_register_and_pronouns(res: str, zh_text: str = "", voice: str = "piseth") -> str:
+    """Upgrade stiff machine-translated titles and standalone pronouns into natural Cambodian TV dubbing."""
+    if not res:
+        return res
+
+    zh = str(zh_text or "")
+
+    # 1. Upgrade bare CEO/President address "ប្រធាន" -> "លោកប្រធាន" (never touching ប្រធានាធិបតី / ប្រធានបទ / អនុប្រធាន)
+    if re.search(r'总裁|总经理|董事长|总[，,\s！!]|^.{0,3}总', zh) or re.match(r'^ប្រធាន(?=[,\s!។])', res):
+        res = re.sub(
+            r'(?<![\u1780-\u17ff])(?<!លោក)(?<!អ្នក)(?<!អនុ)ប្រធាន(?=(?:\s*[,\u17d4!]|\s+(?:កិច្ច|តើ|ខ្ញុំ|គាត់|ពួក|សូម|អញ្ជើញ|នេះ|នោះ)|$))',
+            'លោកប្រធាន',
+            res,
+        )
+
+    # 2. Improve literal "滚出去" / "别让我再看见你" phrasings
+    if '滚出去' in zh:
+        res = re.sub(r'^(?:រមៀល)?ចេញ(?:\s*ទៅ)?[!។\s]*', 'ចេញទៅ! ', res)
+    if '看见你' in zh or '见到你' in zh:
+        res = re.sub(r'ជួបអ្នក(?=\s*(?:ម្តងទៀត|ម្ដងទៀត|ទៀត|[!។?]|$))', 'ឃើញមុខឯង', res)
+
+    # 2b. Replace stiff literal spouse-address & formal imperative "ចូរ"
+    if '老婆' in zh:
+        res = re.sub(r'(^|[។!?]\s*)ប្រពន្ធ(?=(?:[\s,]|កុំ|ស្តាប់|មើល|ចាំ|ឆាប់|កុំភ័យ|កុំយំ))', r'\1អូន', res)
+        res = re.sub(r'\bខ្ញុំ(?=នៅទីនេះ|ការពារ|ស្រឡាញ់)', 'បង', res)
+    if '老公' in zh:
+        res = re.sub(r'(^|[។!?]\s*)ប្តី(?=(?:[\s,]|កុំ|ស្តាប់|មើល|ចាំ|ឆាប់))', r'\1បង', res)
+    if '吧' in zh:
+        res = re.sub(r'(^|[។!?]\s*)ចូរ(?=[\u1780-\u17ff])', r'\1តោះ', res)
+
+    # 3. Determine natural Cambodian pronoun for standalone "អ្នក" based on Chinese cue & speaker
+    is_respectful = ('您' in zh) or any(t in res for t in ('លោកប្រធាន', 'លោកតា', 'លោកយាយ', 'លោកប៉ា', 'អ្នកម៉ាក់', 'លោកម្ចាស់'))
+    is_romantic = any(w in zh for w in ('老婆', '老公', '亲爱的', '宝贝', '嫁给我', '我爱你', '小傻瓜'))
+    if is_respectful:
+        if any(w in zh for w in ('小姐', '女士')):
+            target_pron = 'អ្នកនាង'
+        elif any(w in zh for w in ('夫人', '太太')):
+            target_pron = 'លោកស្រី'
+        else:
+            target_pron = 'លោក'
+    elif is_romantic:
+        target_pron = 'អូន' if voice == 'piseth' else 'បង'
+    else:
+        target_pron = 'ឯង'
+
+    # Object/prepositional standalone "អ្នក" (strictly avoids Khmer compounds like អ្នកណា, អ្នករាល់គ្នា, អ្នកដទៃ, អ្នកម៉ាក់...)
+    verb_or_prep = (
+        r'ធ្វើបាប|ប្រាប់|ជួប|ឃើញ|មើល|សម្លឹង|ជឿ|ជួយ|ស្អប់|ស្រឡាញ់|ការពារ|រង់ចាំ|ចាំ|'
+        r'រក|តាមរក|សួរ|អរគុណ|សុំទោស|ជូន|ឱ្យ|ឲ្យ|បោក|សងសឹក|លើកលែងឱ្យ|អត់ទោសឱ្យ|'
+        r'ទុកចិត្ត|គាំទ្រ|នឹក|ហៅ|ទះ|វាយ|សម្លាប់|ដេញ|បណ្តេញ|លែង|ប៉ះ|រំខាន|គំរាម|'
+        r'បម្រើ|មើលងាយ|ជាមួយ|ចំពោះ|សម្រាប់|លើ|ពី|ដល់|របស់|មុខ|ក្រោយ|ជំនួស'
+    )
+    end_or_particle = r'(?=$|[\s។!?,]|ម្តងទៀត|ម្ដងទៀត|ទៀត|ទេ|ហើយ|ផង|ដែរ|បាន|ឡើយ|ទៅ|សោះ|ទាំងអស់|មែន|ក៏|ឬ|ចុះ|អី|នៅ|ក្នុង|ពេល|ថ្ងៃ|លើ)'
+    res = re.sub(rf'({verb_or_prep})\s*អ្នក{end_or_particle}', rf'\1{target_pron}', res)
+
+    # Subject-position standalone "អ្នក" at start of clause before verb/modal
+    res = re.sub(
+        r'(^|[។!?]\s*)អ្នក(?=\s+(?:មិន|កុំ|ត្រូវ|អាច|ហ៊ាន|ចង់|បាន|នឹង|កំពុង|ដឹង|យល់|ស្មាន|គិត|និយាយ|ធ្វើ|ទៅ|មក|ស្លាប់|ងាប់|ឆ្កួត|ភ្លេច|ចាំ|ជឿ|ស្រឡាញ់|ស្អប់))',
+        rf'\1{target_pron}',
+        res,
+    )
+
+    # Normalize stiff waiting phrase on statements (skip questions)
+    if is_respectful and 'រង់ចាំលោក' in res and '?' not in res and '？' not in res and '吗' not in zh:
+        res = re.sub(r'រង់ចាំលោក(?=[។!\s]*$)', 'រង់ចាំលោកហើយ', res)
+
+    return res
+
+
+def _is_khmer_question(res: str, zh_text: str = "") -> bool:
+    """Detect genuine questions while ignoring negative/universal statements like 'គ្មានអ្នកណា...'."""
+    zh = str(zh_text or "").strip()
+    # Non-question Chinese rhetorical statements ("谁也别想...", "什么都...")
+    zh_non_q_statement = bool(re.search(r'(?:谁也|谁都|什么也|什么都|哪儿也|哪里都|怎么也)', zh))
+    if zh.endswith(('?', '？', '吗', '吗？', '呢？')) and not zh_non_q_statement:
+        return True
+
+    # Strip negative/universal Khmer compounds before scanning for question words
+    q_probe = re.sub(
+        r'គ្មានអ្នកណា|គ្មាននរណា|គ្មានអ្វី|គ្មានរឿងអី|មិនមានអ្វី|មិនអ្វី|'
+        r'អ្វីៗ|អ្វីទាំងអស់|អ្វីក៏ដោយ|អ្នកណាក៏ដោយ|នរណាក៏ដោយ|ឯណាក៏ដោយ|'
+        r'ប៉ុន្មានទេ|ប៉ុន្មានឡើយ',
+        ' ',
+        res,
+    )
+    if zh_non_q_statement and '?' not in q_probe and '？' not in q_probe:
+        return False
+
+    q_words = ('?', '？', 'មែនទេ', 'ស្អី', 'អ្វី', 'នរណា', 'អ្នកណា', 'ម៉េច', 'យ៉ាងម៉េច', 'រឿងអី', 'ឯណា', 'កាលណា', 'ប៉ុន្មាន')
+    # Check only the final clause when multi-clause sentences end with an imperative/statement
+    clauses = [c.strip() for c in re.split(r'[។!?\n]+', q_probe) if c.strip()]
+    tail = clauses[-1] if clauses else q_probe
+    if '?' in res or '？' in res:
+        # Only end sentence with ? if the trailing clause itself is a question (or single clause)
+        return len(clauses) <= 1 or any(q in tail for q in q_words)
+    return any(q in tail for q in q_words)
+
+
 def enrich_khmer_drama_dialogue(
     km_text: str,
     zh_text: str = "",
@@ -634,7 +762,7 @@ def enrich_khmer_drama_dialogue(
         if re.search(pattern, res):
             res = re.sub(pattern, replacement, res)
 
-    # 3. Contextual pronoun conversion (avoid robotic 'អ្នក')
+    # 3. Contextual pronoun & dramatic register polish (avoid robotic 'អ្នក' & bare 'ប្រធាន')
     res = re.sub(r'^(?:តើ)?(?:អ្នក|ឯង)មិនអីទេ(?:\s*មែនទេ)*[?!។.\s]*', 'ឯងមិនអីទេមែនទេ?! ', res)
     res = re.sub(r'កំដរឯង', 'ជូនឯង', res)
     res = re.sub(r'កំដរអ្នក', 'ជូនឯង', res)
@@ -642,25 +770,26 @@ def enrich_khmer_drama_dialogue(
     res = re.sub(r'ផ្ញើឯង', 'ជូនឯង', res)
     res = re.sub(r'ផ្ញើអ្នក', 'ជូនឯង', res)
     res = re.sub(r'ទុកខ្ញុំចោល', 'កុំខ្វល់ពីខ្ញុំអី', res)
+    res = _polish_drama_register_and_pronouns(res, zh_text=zh_text, voice=voice)
 
-    # Clean repeated phrase patterns that can occur during chained substitutions
-    res = re.sub(r'(?:ភ្លាម[!?\s]*)+', 'ភ្លាម! ', res)
-    res = re.sub(r'(?:កុំរត់[!?\s]*)+', 'កុំរត់! ', res)
-    res = re.sub(r'(?:ឆាប់[!?\s]*)+', 'ឆាប់! ', res)
+    # Clean repeated phrase patterns (2+ repetitions only; never split 'ឆាប់ៗ' / 'ភ្លាមៗ')
+    res = re.sub(r'(?<![\u1780-\u17ff])(?:ភ្លាម(?:\s*[!?។]+|\s+)){2,}(?![ៗ\u1780-\u17ff])', 'ភ្លាម! ', res)
+    res = re.sub(r'(?<![\u1780-\u17ff])(?:កុំរត់(?:\s*[!?។]+|\s+)){2,}(?![ៗ\u1780-\u17ff])', 'កុំរត់! ', res)
+    res = re.sub(r'(?<![\u1780-\u17ff])(?:ឆាប់(?:\s*[!?។]+|\s+)){2,}(?![ៗ\u1780-\u17ff])', 'ឆាប់! ', res)
     res = re.sub(r'\s+', ' ', res).strip()
 
     # Determine sentence-ending punctuation based on intent
-    has_question = any(q in res for q in ['?', '？', 'មែនទេ', 'ស្អី', 'អ្វី', 'នរណា', 'អ្នកណា', 'ម៉េច', 'យ៉ាងម៉េច', 'រឿងអី', 'ឯណា', 'កាលណា', 'ប៉ុន្មាន'])
+    has_question = _is_khmer_question(res, zh_text=zh_text)
     if has_question:
         if '!' in res:
-            res = re.sub(r'[!?។.\s]+$', '?!', res)
+            res = re.sub(r'[!?។.,，、\s]+$', '?!', res)
         else:
-            res = re.sub(r'[!?។.\s]+$', '?', res)
+            res = re.sub(r'[!?។.,，、\s]+$', '?', res)
     else:
-        if any(w in res for w in ['!', '！', 'ភ្លាម', 'ឆាប់', 'ឈប់', 'រត់', 'កុំ', 'ជួយ', 'ហ៊ាន', 'ងាប់', 'សម្លាប់', 'បិទមាត់']):
-            res = re.sub(r'[!?។.\s]+$', '!', res)
+        if any(w in res for w in ['!', '！', 'ភ្លាម', 'ឆាប់ឡើង', 'ឆាប់ទៅ', 'ឈប់', 'រត់', 'កុំ', 'ជួយ', 'ហ៊ាន', 'ងាប់', 'សម្លាប់', 'បិទមាត់']):
+            res = re.sub(r'[!?។.,，、\s]+$', '!', res)
         else:
-            res = re.sub(r'[!?។.\s]+$', '។', res)
+            res = re.sub(r'[!?។.,，、\s]+$', '។', res)
 
     # 4. Lip-Sync & Short Interjections Adaptation:
     # Strip unnecessary formal filler particles that ruin fast drama pacing:
@@ -732,21 +861,26 @@ def enrich_khmer_drama_dialogue(
         # Khmer natural spoken rate: ~13 characters per second
         target_max_chars = int(max(6, duration_sec * 14.0))
         # If translation is substantially over the duration budget, trim redundant formal filler
+        # only when non-empty speech remains after stripping.
         if len(res) > target_max_chars:
-            res = re.sub(r'^(?:ខ្ញុំគិតថា|តាមពិតទៅ|ជាការពិតណាស់|តាមពិត|ជាក់ស្តែង)\s*', '', res)
-            res = re.sub(r'^(?:បានធ្វើការ|ធ្វើការ)\s*', '', res)
-            res = re.sub(r'^(?:គឺជា|គឺ)\s*', '', res)
-            res = re.sub(r'\s*(?:នោះឯង|នោះហើយ)[។!.]*$', '!', res)
-            res = re.sub(r'ក្នុងការប្រកួតប្រជែងជាមួយយើង', '', res)
-            res = re.sub(r'ក្នុងការប្រកួតប្រជែង', '', res)
-            res = re.sub(r'\s{2,}', ' ', res).strip()
+            trimmed = re.sub(r'^(?:ខ្ញុំគិតថា|តាមពិតទៅ|ជាការពិតណាស់|តាមពិត|ជាក់ស្តែង)\s*', '', res)
+            trimmed = re.sub(r'^(?:បានធ្វើការ|ធ្វើការ)\s*', '', trimmed)
+            trimmed = re.sub(r'^(?:គឺជា|គឺ)\s*', '', trimmed)
+            trimmed = re.sub(r'\s*(?:នោះឯង|នោះហើយ)[។!.]*$', '!', trimmed)
+            trimmed = re.sub(r'ក្នុងការប្រកួតប្រជែងជាមួយយើង', '', trimmed)
+            trimmed = re.sub(r'ក្នុងការប្រកួតប្រជែង', '', trimmed)
+            trimmed = re.sub(r'\s{2,}', ' ', trimmed).strip()
+            if any(c.isalnum() or '\u1780' <= c <= '\u17ff' for c in trimmed):
+                res = trimmed
 
     # 6. Natural Dialogue Cadence and Emotional Breath Flow:
     # Preserve natural pauses and punctuation for sweet, expressive human speech
+    res = re.sub(r'[,，、]+\s*([!！?？។.])', r'\1', res)
     res = re.sub(r'[,，、]', ', ', res)
     res = re.sub(r'[:：;；—–_~]+', ' ', res)
     res = re.sub(r'[（）\(\)\[\]{}"“\'”`]+', ' ', res)
     res = re.sub(r'\s*([!！?？។.,])\s*', r'\1 ', res)
+    res = re.sub(r'[,，]\s*([!！?？។.])', r'\1', res)
     res = re.sub(r'\s{2,}', ' ', res).strip()
 
     # 7. Clean phonetic preparation
@@ -945,28 +1079,7 @@ def infer_drama_persona_acoustics(
     }
 
 
-BUILTIN_GROQ_KEYS = [
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-    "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",
-]
+BUILTIN_GROQ_KEYS: List[str] = []
 
 
 class DramaTranslator:
@@ -1005,16 +1118,32 @@ class DramaTranslator:
             self.api_key = ""
             self.client = None
 
+    def _live_groq_keys(self) -> List[str]:
+        pool = [str(k).strip() for k in (self.groq_keys or []) if k and str(k).strip().startswith("gsk_")]
+        if self.groq_api_key and str(self.groq_api_key).strip().startswith("gsk_"):
+            sk = str(self.groq_api_key).strip()
+            if sk not in pool:
+                pool.insert(0, sk)
+        if not pool:
+            return []
+        psig = get_pool_signature(pool)
+        if psig and is_ai_pool_bad("groq", psig):
+            return []
+        return [k for k in pool if not is_ai_key_bad("groq", k)]
+
     def get_active_groq_key(self) -> str:
-        if not self.groq_keys:
-            return self.groq_api_key
-        return self.groq_keys[self.current_groq_idx % len(self.groq_keys)]
+        live = self._live_groq_keys()
+        if not live:
+            return ""
+        return live[self.current_groq_idx % len(live)]
 
     def rotate_groq_key(self) -> str:
-        if not self.groq_keys:
-            return self.groq_api_key
-        self.current_groq_idx = (self.current_groq_idx + 1) % len(self.groq_keys)
-        self.groq_api_key = self.groq_keys[self.current_groq_idx]
+        live = self._live_groq_keys()
+        if not live:
+            self.groq_api_key = ""
+            return ""
+        self.current_groq_idx = (self.current_groq_idx + 1) % len(live)
+        self.groq_api_key = live[self.current_groq_idx]
         return self.groq_api_key
 
     def _load_ai_config(self) -> Dict[str, Any]:
@@ -1064,6 +1193,13 @@ class DramaTranslator:
         c = self.clients[self.current_key_idx % len(self.clients)]
         self.current_key_idx = (self.current_key_idx + 1) % len(self.clients)
         return c
+
+    def _pre_normalize_chinese_safe(self, text: str) -> str:
+        """Normalize OCR/ASR character-name & typo variants without bloating batch sentences."""
+        res = text.strip()
+        for pat, rep in CHINESE_OCR_TYPO_NORM:
+            res = re.sub(pat, rep, res)
+        return res.strip()
 
     def _pre_normalize_chinese(self, text: str) -> str:
         """Pre-normalize Chinese drama slang and idioms before machine translation."""
@@ -1159,13 +1295,13 @@ class DramaTranslator:
         except Exception:
             pass
 
-        # 3. Tertiary: Groq Cloud AI Instant Fallback (Qwen 3.8 / GPT-OSS with 20 built-in keys)
+        # 3. Tertiary: Groq Cloud AI Instant Fallback (only if live key exists)
         try:
             active_k = self.get_active_groq_key()
-            if active_k:
+            if active_k and str(active_k).startswith("gsk_") and not is_ai_key_bad("groq", active_k):
                 g_hdrs = {"Authorization": f"Bearer {active_k}", "Content-Type": "application/json"}
                 g_payload = {
-                    "model": "qwen/qwen3.8-27b",
+                    "model": "llama-3.3-70b-versatile",
                     "messages": [
                         {"role": "system", "content": "You are a professional Cambodian film dubbing translator. Translate the text into natural spoken Khmer drama dialogue. Output only the Khmer translation, no explanation."},
                         {"role": "user", "content": cleaned}
@@ -1179,6 +1315,9 @@ class DramaTranslator:
                     km_out = km_out.strip('"`\'')
                     if km_out and any('\u1780' <= c <= '\u17ff' for c in km_out):
                         return self._post_polish_khmer(km_out, cleaned, voice)
+                elif g_resp.status_code in (401, 403):
+                    mark_ai_key_bad("groq", active_k, ttl_sec=1800.0, reason=f"http_{g_resp.status_code}")
+                    self.rotate_groq_key()
         except Exception:
             pass
 
@@ -1286,9 +1425,17 @@ class DramaTranslator:
             return []
 
         texts = []
-        for itm in dialogues:
-            txt = (itm.get("text") or itm.get("text_original") or "").strip()
-            texts.append(txt)
+        direct_dict_hits: Dict[int, str] = {}
+        dict_lookup = custom_dict if isinstance(custom_dict, dict) else load_drama_dictionary()
+        for idx, itm in enumerate(dialogues):
+            raw_txt = (itm.get("text") or itm.get("text_original") or "").strip()
+            norm_txt = self._pre_normalize_chinese_safe(raw_txt) if raw_txt else ""
+            clean_key = re.sub(r'[\s!！?？,，.。~～`\'"]+', '', norm_txt)
+            if clean_key and clean_key in dict_lookup:
+                direct_dict_hits[idx] = dict_lookup[clean_key]
+                texts.append("")  # Skip redundant API/Google translation call for exact dictionary hits
+            else:
+                texts.append(norm_txt)
 
         # ⚡ Optimal Batch Sizing for Zero-Drop & High Speed:
         # 20 lines per chunk ensures gemini-3.8-flash-high never merges, skips, or truncates dialogue lines
@@ -1386,6 +1533,13 @@ class DramaTranslator:
             elif isinstance(c_res, str):
                 all_translated_texts.append(c_res)
 
+        while len(all_translated_texts) < len(dialogues):
+            all_translated_texts.append("")
+
+        for hit_idx, hit_km in direct_dict_hits.items():
+            if 0 <= hit_idx < len(all_translated_texts) and hit_km:
+                all_translated_texts[hit_idx] = hit_km
+
         # Ultra-fast parallel fallback reconciliation for any missing or untranslated lines
         missing_indices = []
         for idx in range(len(dialogues)):
@@ -1393,9 +1547,6 @@ class DramaTranslator:
             has_cjk = any('\u4e00' <= c <= '\u9fff' for c in str(raw_km))
             if not raw_km or has_cjk:
                 missing_indices.append(idx)
-
-        while len(all_translated_texts) < len(dialogues):
-            all_translated_texts.append("")
 
         if missing_indices:
             missing_texts = [(dialogues[mi].get("text") or dialogues[mi].get("text_original") or "").strip() for mi in missing_indices]
@@ -1488,18 +1639,22 @@ class DramaTranslator:
         is_multi: bool = True,
         progress_callback: Optional[Any] = None
     ) -> Optional[List[Dict[str, Any]]]:
-        """Ultra-fast Qwen-3.8-27b / GPT-OSS-120b / Llama via Groq Cloud API for cinematic Khmer dubbing with Zero-Drop Guarantee."""
-        active_key = self.get_active_groq_key()
-        if not active_key or not str(active_key).startswith("gsk_"):
+        """Ultra-fast Llama via Groq Cloud API for cinematic Khmer dubbing with Zero-Drop Guarantee."""
+        live_keys = self._live_groq_keys()
+        if not live_keys:
             return None
 
         client = self.get_http_client()
         chunk_size = 25
-        candidate_models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it", "qwen/qwen3.8-27b"]
+        candidate_models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+        pool_sig = get_pool_signature(self.groq_keys)
+        consec_401 = [0]
 
         chunks = [dialogues[i:i + chunk_size] for i in range(0, len(dialogues), chunk_size)]
 
         async def _process_groq_chunk(chunk: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
+            if not self._live_groq_keys():
+                return None
             enriched_chunk = []
             for itm in chunk:
                 c_itm = dict(itm)
@@ -1526,6 +1681,8 @@ Return JSON object with key "dialogues" containing an array with keys: id, start
 
             for model_name in candidate_models:
                 cur_key = self.get_active_groq_key()
+                if not cur_key:
+                    return None
                 headers = {
                     "Authorization": f"Bearer {cur_key}",
                     "Content-Type": "application/json",
@@ -1543,6 +1700,7 @@ Return JSON object with key "dialogues" containing an array with keys: id, start
                 try:
                     resp = await client.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=20.0)
                     if resp.status_code == 200:
+                        consec_401[0] = 0
                         r_data = resp.json()
                         content = r_data["choices"][0]["message"]["content"]
                         parsed = json.loads(content)
@@ -1588,7 +1746,17 @@ Return JSON object with key "dialogues" containing an array with keys: id, start
                                     except Exception:
                                         item["emotion"] = "neutral"
                             return items
-                    elif resp.status_code in (401, 403, 429):
+                    elif resp.status_code in (401, 403):
+                        mark_ai_key_bad("groq", cur_key, ttl_sec=1800.0, reason=f"http_{resp.status_code}")
+                        consec_401[0] += 1
+                        if consec_401[0] >= 3 and pool_sig:
+                            mark_ai_pool_bad("groq", pool_sig, ttl_sec=1800.0, reason="pool_401_exhausted")
+                            return None
+                        nxt = self.rotate_groq_key()
+                        if not nxt:
+                            return None
+                        continue
+                    elif resp.status_code == 429:
                         self.rotate_groq_key()
                         continue
                     elif resp.status_code == 404:
@@ -1691,30 +1859,29 @@ Return JSON object with key "dialogues" containing an array with keys: id, start
             active_system_prompt = active_system_prompt + glossary_block
 
         # 0. Primary Online Cloud AI: Nisay Gateway (gemini-3.8-flash-high)
-        if NISAY_TRANSLATE_AVAILABLE:
-            nisay_k = get_nisay_api_key()
-            if nisay_k and nisay_k != "nisay-YOUR_API_KEY":
-                try:
-                    print(f"[SN AI CLOUD TRANSLATE] Translating {len(dialogues)} dialogues via Online Cloud Server...")
-                    nisay_res = await self.translate_dialogues_nisay(
-                        dialogues=dialogues,
-                        source_lang=source_lang,
-                        target_voice_override=target_voice_override,
-                        category="chinese_general",
-                        custom_dict=custom_dict,
-                        mode=mode,
-                        drama_title=drama_title,
-                        episode_number=episode_number,
-                        progress_callback=progress_callback
-                    )
-                    if nisay_res and len(nisay_res) == len(dialogues):
-                        print(f"[OK] SN AI Cloud Server translated {len(nisay_res)} dialogues successfully!")
-                        return nisay_res
-                except Exception as ne:
-                    print(f"SN AI Cloud translation note: {ne}")
+        nisay_k = get_nisay_api_key() if NISAY_TRANSLATE_AVAILABLE else ""
+        if NISAY_TRANSLATE_AVAILABLE and nisay_k and nisay_k != "nisay-YOUR_API_KEY" and not is_nisay_circuit_open(nisay_k):
+            try:
+                print(f"[SN AI CLOUD TRANSLATE] Translating {len(dialogues)} dialogues via Online Cloud Server...")
+                nisay_res = await self.translate_dialogues_nisay(
+                    dialogues=dialogues,
+                    source_lang=source_lang,
+                    target_voice_override=target_voice_override,
+                    category="chinese_general",
+                    custom_dict=custom_dict,
+                    mode=mode,
+                    drama_title=drama_title,
+                    episode_number=episode_number,
+                    progress_callback=progress_callback
+                )
+                if nisay_res and len(nisay_res) == len(dialogues):
+                    print(f"[OK] SN AI Cloud Server translated {len(nisay_res)} dialogues successfully!")
+                    return nisay_res
+            except Exception as ne:
+                print(f"SN AI Cloud translation note: {ne}")
 
-        # 1. Groq Ultra-Fast AI (Parallel Chunks, 500-800 tokens/sec)
-        if self.groq_api_key and str(self.groq_api_key).startswith("gsk_"):
+        # 1. Groq Ultra-Fast AI (Parallel Chunks, only when healthy live key exists)
+        if self._live_groq_keys():
             try:
                 groq_res = await self.translate_dialogues_groq(
                     dialogues=dialogues,
@@ -1856,6 +2023,25 @@ Return ONLY valid JSON array with keys: id, start, end, text_original, text_km, 
                     return [g_translated_map[i] for i in range(len(dialogues))]
             except Exception as e:
                 print(f"Gemini translation note: {e}. Using professional free drama dubbing engine.")
+
+        # 2.5 High-Speed Batch Failover (25 lines/req + disk cache) when primary Cloud LLMs are unavailable
+        if NISAY_TRANSLATE_AVAILABLE:
+            try:
+                batch_fb_res = await self.translate_dialogues_nisay(
+                    dialogues=dialogues,
+                    source_lang=source_lang,
+                    target_voice_override=target_voice_override,
+                    category="chinese_general",
+                    custom_dict=custom_dict,
+                    mode=mode,
+                    drama_title=drama_title,
+                    episode_number=episode_number,
+                    progress_callback=progress_callback
+                )
+                if batch_fb_res and len(batch_fb_res) == len(dialogues):
+                    return batch_fb_res
+            except Exception as bfb_err:
+                print(f"Batch failover note: {bfb_err}")
 
         # Cloud-Server-Only Enforcement with Auto-Healing Fallback:
         # Prioritizes online cloud servers, but if upstream provider capacity is exhausted,

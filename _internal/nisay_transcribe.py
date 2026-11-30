@@ -19,6 +19,13 @@ from typing import Dict, Any, List, Optional, Union
 # Current HTTP stack in host project
 import requests
 
+try:
+    from nisay_translate import is_nisay_circuit_open, trip_nisay_circuit, reset_nisay_circuit
+except Exception:
+    def is_nisay_circuit_open(key=None): return False
+    def trip_nisay_circuit(duration_sec=300.0, key=None): pass
+    def reset_nisay_circuit(): pass
+
 BASE_URL = "https://api.nisay.store/v1"
 TRANSCRIBE_ENDPOINT = f"{BASE_URL}/audio/transcriptions"
 DEFAULT_MODEL = "nisay-transcribe"
@@ -146,6 +153,9 @@ def transcribe_audio(
             "Missing Cloud Speech API Key. Please check your SN TOOL configuration in Settings."
         )
 
+    if is_nisay_circuit_open(resolved_key):
+        raise RuntimeError("403 SN Cloud Speech key cooldown active - engaging fast fallback")
+
     headers = {
         "Authorization": f"Bearer {resolved_key}"
     }
@@ -191,6 +201,7 @@ def transcribe_audio(
                     )
 
                 if resp.status_code == 401 or (resp.status_code == 403 and "API key" in resp.text and "MODEL_NOT_ASSIGNED" not in resp.text):
+                    trip_nisay_circuit(1800.0, key=resolved_key)
                     raise RuntimeError("403 Forbidden: check Cloud API Key in SN TOOL Settings")
 
                 if resp.status_code == 422:
@@ -431,6 +442,9 @@ def transcribe_to_segments(
             print(f"[SN CLOUD CHUNK {chunk_idx+1}/{total_chunks}] Transcribed {len(chunk_segs)} segments ({c_start:.1f}s - {c_start+c_dur:.1f}s)")
         except Exception as ce:
             print(f"[SN CLOUD CHUNK {chunk_idx+1}] Warning: {ce}")
+            err_l = str(ce).lower()
+            if "401" in err_l or "403" in err_l or "cooldown" in err_l or "forbidden" in err_l:
+                break
         finally:
             if tmp_chunk and os.path.exists(tmp_chunk):
                 try:

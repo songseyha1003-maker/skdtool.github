@@ -670,6 +670,115 @@ MCowBQYDK2VwAyEA21XfUMN6vSSA1WZOmVD7Yy9cnihL3Q0C0hR57ewHHe8=
 
 _SERVER_ACTIVE_DEVICES: Dict[str, Dict[str, float]] = {}  # {license_key: {hwid: last_seen}}
 _SERVER_RATE_LIMITS: Dict[str, List[float]] = {}          # {hwid: [timestamps]}
+_SERVER_ENFORCE_LOCK = threading.Lock()
+_SERVER_DEVICES_LOADED = False
+SERVER_ACTIVE_DEVICES_FILE = Path(__file__).resolve().parent / "data" / ".server_active_devices.json"
+
+
+def _prune_server_active_devices_unlocked(now: float) -> bool:
+    """Drop device entries inactive for >24h and empty key buckets. Returns True if changed."""
+    changed = False
+    for key in list(_SERVER_ACTIVE_DEVICES.keys()):
+        raw_map = _SERVER_ACTIVE_DEVICES.get(key) or {}
+        fresh = {h: float(t) for h, t in raw_map.items() if (now - float(t)) < 86400.0}
+        if len(fresh) != len(raw_map):
+            changed = True
+        if fresh:
+            _SERVER_ACTIVE_DEVICES[key] = fresh
+        else:
+            del _SERVER_ACTIVE_DEVICES[key]
+            changed = True
+    return changed
+
+
+def _load_server_active_devices_unlocked(now: float) -> None:
+    """Hydrate persisted server lease device locks once on startup."""
+    global _SERVER_DEVICES_LOADED
+    if _SERVER_DEVICES_LOADED:
+        return
+    _SERVER_DEVICES_LOADED = True
+    if not SERVER_ACTIVE_DEVICES_FILE.exists():
+        return
+    try:
+        raw = json.loads(SERVER_ACTIVE_DEVICES_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for k, hw_map in raw.items():
+                if not isinstance(hw_map, dict):
+                    continue
+                ck = str(k).strip().upper()
+                merged = _SERVER_ACTIVE_DEVICES.setdefault(ck, {})
+                for hw, ts in hw_map.items():
+                    try:
+                        merged[str(hw).strip().upper()] = max(float(ts), merged.get(str(hw).strip().upper(), 0.0))
+                    except (TypeError, ValueError):
+                        pass
+        if _prune_server_active_devices_unlocked(now):
+            _save_server_active_devices_unlocked()
+    except Exception:
+        pass
+
+
+def _save_server_active_devices_unlocked() -> None:
+    """Persist active lease device locks atomically across admin server restarts."""
+    try:
+        payload = json.dumps(_SERVER_ACTIVE_DEVICES, indent=2, sort_keys=True)
+        _atomic_write_license_file(SERVER_ACTIVE_DEVICES_FILE, payload)
+    except Exception:
+        pass
+
+
+def _is_admin_private_key_ready() -> bool:
+    """Return True when data/admin_private_key.pem is present and readable."""
+    for priv_file in (resolve_file_path("data/admin_private_key.pem"), Path("data/admin_private_key.pem")):
+        if not priv_file.exists():
+            continue
+        try:
+            from cryptography.hazmat.primitives import serialization
+            serialization.load_pem_private_key(priv_file.read_bytes(), password=None)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def get_server_lease_status(license_key: Optional[str] = None) -> Dict[str, Any]:
+    """Return lease signing readiness and active device lock counts."""
+    now = time.time()
+    with _SERVER_ENFORCE_LOCK:
+        _load_server_active_devices_unlocked(now)
+        if _prune_server_active_devices_unlocked(now):
+            _save_server_active_devices_unlocked()
+        active_key_count = len(_SERVER_ACTIVE_DEVICES)
+        active_device_count = sum(len(hw) for hw in _SERVER_ACTIVE_DEVICES.values())
+        res: Dict[str, Any] = {
+            "signing_key_ready": _is_admin_private_key_ready(),
+            "active_lease_keys": active_key_count,
+            "active_lease_devices": active_device_count,
+        }
+        if license_key:
+            ck = str(license_key).strip().upper()
+            res["license_key"] = ck
+            res["key_devices"] = [
+                {"hwid": hw, "last_seen": ts}
+                for hw, ts in sorted((_SERVER_ACTIVE_DEVICES.get(ck) or {}).items())
+            ]
+        return res
+
+
+def clear_server_active_devices(license_key: Optional[str] = None) -> int:
+    """Release stored device locks for one license key or all keys. Returns cleared device count."""
+    now = time.time()
+    with _SERVER_ENFORCE_LOCK:
+        _load_server_active_devices_unlocked(now)
+        if license_key:
+            ck = str(license_key).strip().upper()
+            removed = len(_SERVER_ACTIVE_DEVICES.pop(ck, {}))
+        else:
+            removed = sum(len(hw) for hw in _SERVER_ACTIVE_DEVICES.values())
+            _SERVER_ACTIVE_DEVICES.clear()
+        if removed > 0 or not license_key:
+            _save_server_active_devices_unlocked()
+        return removed
 
 def get_admin_public_key():
     """Load client-safe public verification key."""
@@ -717,54 +826,57 @@ def server_enforce_device_limit(license_key: str, hwid: str, max_devices: int = 
     """
     Server-Side Device Limit Enforcement:
     Checks how many unique hardware IDs are actively consuming this license key.
-    Prevents single-license sharing across unauthorized multiple computers.
+    Persists across admin server restarts to prevent single-license sharing.
     """
-    global _SERVER_ACTIVE_DEVICES
     now = time.time()
     clean_k = license_key.strip().upper()
     clean_hwid = hwid.strip().upper()
 
-    if clean_k not in _SERVER_ACTIVE_DEVICES:
-        _SERVER_ACTIVE_DEVICES[clean_k] = {}
+    with _SERVER_ENFORCE_LOCK:
+        _load_server_active_devices_unlocked(now)
+        pruned = _prune_server_active_devices_unlocked(now)
+        active_map = _SERVER_ACTIVE_DEVICES.setdefault(clean_k, {})
 
-    # Purge stale devices inactive for > 24 hours (86400s)
-    _SERVER_ACTIVE_DEVICES[clean_k] = {
-        h: t for h, t in _SERVER_ACTIVE_DEVICES[clean_k].items() if (now - t) < 86400.0
-    }
+        if clean_hwid in active_map:
+            prev_ts = active_map[clean_hwid]
+            active_map[clean_hwid] = now
+            if pruned or (now - prev_ts) >= 60.0:
+                _save_server_active_devices_unlocked()
+            return True, "Device authorized"
 
-    active_hwids = list(_SERVER_ACTIVE_DEVICES[clean_k].keys())
+        if len(active_map) >= max_devices:
+            if pruned:
+                _save_server_active_devices_unlocked()
+            return False, (
+                f"Server-Side Enforcement: Device limit exceeded "
+                f"({len(active_map)}/{max_devices} active machines). Key already locked to another device."
+            )
 
-    # If already registered or under limit
-    if clean_hwid in active_hwids:
-        _SERVER_ACTIVE_DEVICES[clean_k][clean_hwid] = now
-        return True, "Device authorized"
-
-    if len(active_hwids) >= max_devices:
-        return False, f"Server-Side Enforcement: Device limit exceeded ({len(active_hwids)}/{max_devices} active machines). Key already locked to another device."
-
-    _SERVER_ACTIVE_DEVICES[clean_k][clean_hwid] = now
-    return True, f"Device registered ({len(active_hwids) + 1}/{max_devices})"
+        active_map[clean_hwid] = now
+        _save_server_active_devices_unlocked()
+        return True, f"Device registered ({len(active_map)}/{max_devices})"
 
 def server_enforce_rate_limit(hwid: str, max_requests_per_minute: int = 30) -> Tuple[bool, str]:
     """
     Server-Side Request Rate Limiting:
     Blocks automated denial-of-service or key-harvesting flood attacks.
     """
-    global _SERVER_RATE_LIMITS
     now = time.time()
     clean_hwid = hwid.strip().upper()
 
-    if clean_hwid not in _SERVER_RATE_LIMITS:
-        _SERVER_RATE_LIMITS[clean_hwid] = []
+    with _SERVER_ENFORCE_LOCK:
+        # Keep timestamps within the last 60 seconds
+        recent = [t for t in _SERVER_RATE_LIMITS.get(clean_hwid, []) if (now - t) < 60.0]
+        _SERVER_RATE_LIMITS[clean_hwid] = recent
 
-    # Keep timestamps within the last 60 seconds
-    _SERVER_RATE_LIMITS[clean_hwid] = [t for t in _SERVER_RATE_LIMITS[clean_hwid] if (now - t) < 60.0]
+        if len(recent) >= max_requests_per_minute:
+            return False, (
+                f"Server-Side Enforcement: Rate limit exceeded "
+                f"({len(recent)}/{max_requests_per_minute} req/min). Please slow down."
+            )
 
-    if len(_SERVER_RATE_LIMITS[clean_hwid]) >= max_requests_per_minute:
-        return False, f"Server-Side Enforcement: Rate limit exceeded ({len(_SERVER_RATE_LIMITS[clean_hwid])}/{max_requests_per_minute} req/min). Please slow down."
-
-    _SERVER_RATE_LIMITS[clean_hwid].append(now)
-    return True, "Rate limit OK"
+        recent.append(now)
+        return True, "Rate limit OK"
 
 def generate_server_lease_token(license_key: str, hwid: str, plan: str = "PRO") -> Dict[str, Any]:
     """
@@ -1262,16 +1374,104 @@ def get_machine_hwid() -> str:
     return _CACHED_HWID
 
 
+_LICENSE_IO_LOCK = threading.RLock()
+
+
+def _atomic_write_license_file(target_path: Path, content: str) -> None:
+    """Thread-safe atomic license.key write preventing concurrent half-written reads."""
+    with _LICENSE_IO_LOCK:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_path.with_name(f".{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(content, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(str(tmp), str(target_path))
+                return
+            except PermissionError:
+                if attempt == 4:
+                    target_path.write_text(content, encoding="utf-8")
+                    tmp.unlink(missing_ok=True)
+                    return
+                time.sleep(0.05)
+
+
+def _read_license_file_safe(target_path: Path) -> str:
+    """Read license.key safely with brief retry if another writer is finishing atomic swap."""
+    with _LICENSE_IO_LOCK:
+        for attempt in range(3):
+            try:
+                txt = target_path.read_text(encoding="utf-8").strip()
+                if txt:
+                    return txt
+            except Exception:
+                pass
+            if attempt < 2:
+                time.sleep(0.05)
+        return ""
+
+
+class _CompatFernet:
+    """
+    Standard Fernet-compatible AES-128-CBC + HMAC-SHA256 cipher using cryptography.hazmat.
+    Ensures frozen PyInstaller executables lacking cryptography.fernet in PYZ read/write
+    the exact same SN_VAULT_V2 HWID-encrypted tokens as standard Python environments.
+    """
+    def __init__(self, key_b64):
+        import base64
+        raw = base64.urlsafe_b64decode(key_b64 if isinstance(key_b64, bytes) else str(key_b64).encode("ascii"))
+        if len(raw) != 32:
+            raise ValueError("Fernet key must be 32 url-safe base64-encoded bytes.")
+        self._signing_key = raw[:16]
+        self._enc_key = raw[16:]
+
+    def encrypt(self, data: bytes) -> bytes:
+        import base64
+        import struct
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        ts = int(time.time())
+        iv = os.urandom(16)
+        pad_len = 16 - (len(data) % 16)
+        padded = data + bytes([pad_len]) * pad_len
+        enc = Cipher(algorithms.AES(self._enc_key), modes.CBC(iv)).encryptor()
+        ct = enc.update(padded) + enc.finalize()
+        basic = b"\x80" + struct.pack(">Q", ts) + iv + ct
+        sig = hmac.new(self._signing_key, basic, hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(basic + sig)
+
+    def decrypt(self, token: bytes, ttl=None) -> bytes:
+        import base64
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        raw = base64.urlsafe_b64decode(token)
+        if len(raw) < 57 or raw[0] != 0x80:
+            raise ValueError("Invalid Fernet token")
+        basic = raw[:-32]
+        sig = raw[-32:]
+        expected = hmac.new(self._signing_key, basic, hashlib.sha256).digest()
+        if not hmac.compare_digest(sig, expected):
+            raise ValueError("Invalid Fernet HMAC")
+        iv = basic[9:25]
+        ct = basic[25:]
+        dec = Cipher(algorithms.AES(self._enc_key), modes.CBC(iv)).decryptor()
+        padded = dec.update(ct) + dec.finalize()
+        pad_len = padded[-1]
+        if pad_len < 1 or pad_len > 16 or padded[-pad_len:] != bytes([pad_len]) * pad_len:
+            raise ValueError("Invalid PKCS7 padding")
+        return padded[:-pad_len]
+
+
 def _get_hwid_cipher(hwid: Optional[str] = None):
     try:
-        from cryptography.fernet import Fernet
         import base64
         target_hwid = (hwid or get_machine_hwid()).strip().upper()
         salt_bytes = b"SN_TOOL_HARDWARE_KEY_DERIVATION_SALT_2026"
         derived_key = base64.urlsafe_b64encode(
             hashlib.sha256(f"{target_hwid}|{SECRET_ADMIN_SALT}".encode() + salt_bytes).digest()
         )
-        return Fernet(derived_key)
+        try:
+            from cryptography.fernet import Fernet
+            return Fernet(derived_key)
+        except ImportError:
+            return _CompatFernet(derived_key)
     except Exception:
         return None
 
@@ -1695,6 +1895,11 @@ def revoke_license_key(target_key: str, reason: str = "Banned by Admin") -> Tupl
             pass
 
     try:
+        clear_server_active_devices(cleaned)
+    except Exception:
+        pass
+
+    try:
         sync_online_keys()
         push_online_registry_async()
     except Exception:
@@ -1754,6 +1959,11 @@ def unrevoke_license_key(target_key: str) -> Tuple[bool, str]:
                     json.dump(ck, f, indent=2, ensure_ascii=False)
         except Exception:
             pass
+
+    try:
+        clear_server_active_devices(cleaned)
+    except Exception:
+        pass
 
     try:
         sync_online_keys()
@@ -1861,6 +2071,11 @@ def delete_license_key_record(target_key: str) -> Tuple[bool, str]:
                 f.writelines(new_lines)
         except Exception:
             pass
+
+    try:
+        clear_server_active_devices(cleaned)
+    except Exception:
+        pass
 
     try:
         sync_online_keys()
@@ -2223,7 +2438,13 @@ def clear_all_admin_keys() -> Tuple[bool, str]:
             pass
 
     try:
+        clear_server_active_devices(None)
+    except Exception:
+        pass
+
+    try:
         sync_online_keys()
+        push_online_registry_async()
     except Exception:
         pass
 
@@ -2952,8 +3173,7 @@ def activate_license_on_device(license_key: str, client_name: Optional[str] = No
 
     try:
         enc_token = encrypt_license_token(data_to_save, current_hwid)
-        with open(LICENSE_FILE, "w", encoding="utf-8") as f:
-            f.write(enc_token)
+        _atomic_write_license_file(LICENSE_FILE, enc_token)
     except Exception as e:
         return False, f"Could not write license file: {e}", {}
 
@@ -3058,8 +3278,8 @@ def check_current_device_license() -> Dict[str, Any]:
         }
 
     try:
-        raw_lic = lic_path.read_text(encoding="utf-8").strip()
-        data = decrypt_license_token(raw_lic, current_hwid)
+        raw_lic = _read_license_file_safe(lic_path)
+        data = decrypt_license_token(raw_lic, current_hwid) if raw_lic else None
         if not data:
             return {
                 "is_activated": False,
@@ -3071,7 +3291,7 @@ def check_current_device_license() -> Dict[str, Any]:
         if not raw_lic.startswith("SN_VAULT_V2:"):
             try:
                 upgraded_token = encrypt_license_token(data, current_hwid)
-                lic_path.write_text(upgraded_token, encoding="utf-8")
+                _atomic_write_license_file(lic_path, upgraded_token)
             except Exception:
                 pass
 
@@ -3147,7 +3367,7 @@ def check_current_device_license() -> Dict[str, Any]:
                     data["checksum"] = hmac.new(SECRET_ADMIN_SALT.encode(), f"{license_key}|{saved_hwid}".encode(), hashlib.sha256).hexdigest()[:16]
                     try:
                         enc_token = encrypt_license_token(data, current_hwid)
-                        lic_path.write_text(enc_token, encoding="utf-8")
+                        _atomic_write_license_file(lic_path, enc_token)
                     except Exception:
                         pass
         except Exception:

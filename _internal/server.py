@@ -88,6 +88,7 @@ from downloader import (
     extract_youtube_hls_master_tracks
 )
 import hongguo_db
+import hongguo_service
 import shortmax_service
 from recap_engine import RecapEngine, VIRAL_KHMER_HOOKS
 from batch_engine import batch_manager, EXPORTS_DIR
@@ -665,7 +666,8 @@ def render_video_endpoint(project_id):
     data = request.get_json(silent=True) or {}
     burn_sub = request.args.get("burn_subtitles") or data.get("burn_subtitles") or "false"
     burn_sub = str(burn_sub).lower() in ("true", "1", "yes")
-    aspect_ratio = request.args.get("aspect_ratio") or data.get("aspect_ratio") or "16:9"
+    cfg_story = load_stored_story_config()
+    aspect_ratio = request.args.get("aspect_ratio") or data.get("aspect_ratio") or cfg_story.get("aspect_ratio", "original")
     watermark = request.args.get("watermark") or data.get("watermark") or ""
     overlay_config = data.get("overlay_config")
     
@@ -704,8 +706,8 @@ def batch_upload_endpoint():
         cfg = load_stored_story_config()
         voice_mode = cfg.get("khmer_voice", "piseth") if not cfg.get("auto_multi_voice", False) else "auto_multi"
     drama_mode = request.form.get("drama_mode", "drama_dubbing")
-    aspect_ratio = request.form.get("aspect_ratio", "16:9")
     cfg = load_stored_story_config()
+    aspect_ratio = request.form.get("aspect_ratio") or cfg.get("aspect_ratio", "original")
     burn_sub_default = "true" if cfg.get("subtitle_mode", "none") == "burn" else "false"
     burn_subtitles = request.form.get("burn_subtitles", burn_sub_default).lower() in ("true", "1", "yes")
     separate_bgm = request.form.get("separate_bgm", "true").lower() == "true"
@@ -862,8 +864,8 @@ def load_stored_story_config() -> dict:
         "khmer_voice": "piseth",
         "auto_multi_voice": True,
         "source_lang": "auto",
-        "whisper_model": "medium",
-        "aspect_ratio": "9:16",
+        "whisper_model": "auto",
+        "aspect_ratio": "original",
         "subtitle_mode": "none",
         "dubbing_mode": "smart_bgm",
         "ducking_volume": "0.15",
@@ -884,6 +886,11 @@ def set_gemini_api_key():
     pm.translator.set_api_keys(valid_gemini)
     if valid_gemini:
         os.environ["GEMINI_API_KEY"] = "\n".join(valid_gemini)
+    try:
+        from nisay_translate import clear_ai_key_health
+        clear_ai_key_health()
+    except Exception:
+        pass
     return jsonify({"success": True, "message": "API keys updated."})
 
 
@@ -923,8 +930,11 @@ def set_ai_config_endpoint():
         keys_raw = "\n".join(keys)
 
     existing_cfg = load_stored_ai_config()
-    groq_api_key = existing_cfg.get("groq_api_key", "")
+    groq_input = data.get("groq_api_key", "")
+    groq_api_key = groq_input.strip() if isinstance(groq_input, str) and groq_input.strip() else existing_cfg.get("groq_api_key", "")
     groq_keys = existing_cfg.get("groq_keys", [])
+    if isinstance(data.get("groq_keys"), list):
+        groq_keys = [str(k).strip() for k in data["groq_keys"] if str(k).strip().startswith("gsk_")]
 
     gemini_api_key = data.get("gemini_api_key", "").strip()
     if gemini_api_key and gemini_api_key not in keys:
@@ -975,6 +985,12 @@ def set_ai_config_endpoint():
     pm.translator.groq_keys = groq_keys
     if groq_api_key:
         os.environ["GROQ_API_KEY"] = groq_api_key
+
+    try:
+        from nisay_translate import clear_ai_key_health
+        clear_ai_key_health()
+    except Exception:
+        pass
 
     safe_cfg = {
         "engine": engine,
@@ -1059,36 +1075,6 @@ def series_merge_endpoint():
         })
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
-
-@app.route("/api/story-config", methods=["GET", "POST"])
-def story_config_endpoint():
-    cfg_file = get_data_file("story_config.json", create_dir=True)
-    if request.method == "POST":
-        data = request.get_json(force=True) or {}
-        cfg = {}
-        if cfg_file.exists():
-            try:
-                with open(cfg_file, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-            except Exception:
-                pass
-        cfg.update(data)
-        cfg_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(cfg_file, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        return jsonify({"success": True, "config": cfg})
-
-    # GET
-    cfg = {}
-    if cfg_file.exists():
-        try:
-            with open(cfg_file, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-        except Exception:
-            pass
-    return jsonify({"success": True, "config": cfg})
-
 
 
 @app.route("/api/check-keys", methods=["POST"])
@@ -1200,6 +1186,13 @@ def set_story_config_endpoint():
     STORY_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(STORY_CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+    try:
+        w_mod = str(cfg.get("whisper_model", "auto") or "auto").strip().lower()
+        pm.stt_engine.set_model_size(w_mod)
+        batch_manager.stt.set_model_size(w_mod)
+    except Exception:
+        pass
 
     return jsonify({
         "success": True,
@@ -1380,7 +1373,7 @@ def downloader_categories_endpoint():
 
 @app.route("/api/downloader/catalog", methods=["GET"])
 def downloader_catalog_endpoint():
-    """Get list of catalog dramas with optional platform, category, pagination & search filters."""
+    """Get list of catalog dramas with optional platform, category, pagination & playable filters."""
     platform = request.args.get("platform", "all").lower()
     category = request.args.get("category", "all").lower()
     query = request.args.get("q", "").strip()
@@ -1388,6 +1381,7 @@ def downloader_catalog_endpoint():
     limit = int(request.args.get("limit", 60))
     sort = request.args.get("sort", "popular").lower()
     refresh = request.args.get("refresh", "0").lower() in ("1", "true", "yes")
+    playable_only = request.args.get("playable_only", "0").lower() in ("1", "true", "yes")
     if refresh:
         sort = "random"
     offset = max(0, (page - 1) * limit)
@@ -1398,7 +1392,8 @@ def downloader_catalog_endpoint():
         platform=platform if platform != "all" else None,
         limit=limit,
         offset=offset,
-        sort=sort
+        sort=sort,
+        playable_only=playable_only,
     )
 
     has_more = True if (sort == "random" or refresh) else ((offset + len(dramas)) < total_count)
@@ -1410,6 +1405,23 @@ def downloader_catalog_endpoint():
         "limit": limit,
         "has_more": has_more
     })
+
+
+@app.route("/api/downloader/sync-vod", methods=["POST"])
+def downloader_sync_vod_endpoint():
+    """Sync newest playable short dramas (短剧) from active VOD CDNs into Hongguo catalog."""
+    data = request.get_json(silent=True) or {}
+    pages = int(data.get("pages", 2))
+    try:
+        res = hongguo_db.sync_live_vod_short_dramas(max_pages=pages)
+        return jsonify({
+            "success": bool(res.get("ok")),
+            "synced_items": res.get("synced_items", 0),
+            "new_catalog_dramas": res.get("new_catalog_dramas", 0),
+            "total_playable_hongguo": res.get("total_playable_hongguo", 0),
+        })
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 
 @app.route("/api/downloader/analyze", methods=["POST"])
@@ -2048,12 +2060,14 @@ def downloader_open_folder_endpoint():
         data = request.args
     
     target_folder = data.get("folder") or drama_downloader.last_download_dir
+    is_specific_drama_dir = bool(target_folder)
     if not target_folder:
         if drama_downloader.current_drama:
             raw_title = drama_downloader.current_drama.get("title_cn") or drama_downloader.current_drama.get("title", "Drama")
             safe_title = re.sub(r'[\\/*?:"<>|《》]', "_", raw_title).strip() or "Hongguo_Drama"
             base_dir = "D:/SN_Dramas" if os.path.exists("D:/") else "C:/SN_Dramas"
             target_folder = os.path.join(base_dir, safe_title)
+            is_specific_drama_dir = True
         else:
             target_folder = "D:/SN_Dramas" if os.path.exists("D:/") else "C:/SN_Dramas"
 
@@ -2063,11 +2077,12 @@ def downloader_open_folder_endpoint():
         p = Path(target_folder)
         p.mkdir(parents=True, exist_ok=True)
 
-    try:
-        hongguo_service.standardize_folder(p)
-        hongguo_service.clean_stray_download_artifacts(p)
-    except Exception:
-        pass
+    if is_specific_drama_dir and not hongguo_service._is_unsafe_library_root(p):
+        try:
+            hongguo_service.standardize_folder(p)
+            hongguo_service.clean_stray_download_artifacts(p)
+        except Exception as e:
+            print(f"[Downloader] Open-folder cleanup note for {p}: {e}")
 
     try:
         resolved_str = str(p.resolve()).replace("/", "\\")
@@ -3302,8 +3317,8 @@ def auto_dub_video_endpoint():
     mode = request.form.get("drama_mode", "drama_dubbing")
     source_lang = request.form.get("source_lang", "auto")
     voice_override = request.form.get("voice_override")
-    aspect_ratio = request.form.get("aspect_ratio", "16:9")
     cfg = load_stored_story_config()
+    aspect_ratio = request.form.get("aspect_ratio") or cfg.get("aspect_ratio", "original")
     burn_sub_default = "true" if cfg.get("subtitle_mode", "none") == "burn" else "false"
     burn_subtitles = request.form.get("burn_subtitles", burn_sub_default).lower() in ("true", "1", "yes")
     

@@ -1,4 +1,4 @@
-# SN TOOL - Universal PowerShell Client Updater (v2.0.7+)
+# SN TOOL - Universal PowerShell Client Updater (v2.0.8+)
 # Preserves license.key & user AI provider keys, verifies SHA-256, and updates cleanly.
 # Can be run locally OR via 1-line web command: irm <url> | iex
 
@@ -153,14 +153,22 @@ $savedUserAiKeys = $null
 if (Test-Path $aiCfgPath) {
     try {
         $oldAi = Get-Content -Path $aiCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($oldAi.gemini_api_key -or ($oldAi.keys -and $oldAi.keys.Count -gt 0) -or $oldAi.keys_raw) {
-            $savedUserAiKeys = @{
-                gemini_api_key = $oldAi.gemini_api_key
-                keys = $oldAi.keys
-                keys_raw = $oldAi.keys_raw
-                nisay_api_key = $oldAi.nisay_api_key
+        $tmpAiBackup = @{}
+        foreach ($prop in $oldAi.PSObject.Properties) {
+            $pname = [string]$prop.Name
+            $pval = $prop.Value
+            $isKeyField = ($pname -match '^(gemini_api_key|keys|keys_raw|nisay_api_key|groq_api_key|groq_keys)$') -or ($pname -match '_(api_key|keys|secret|token)$')
+            $hasValue = ($null -ne $pval) -and (
+                ($pval -is [System.Array] -and $pval.Count -gt 0) -or
+                (-not ($pval -is [System.Array]) -and [string]::IsNullOrWhiteSpace([string]$pval) -eq $false)
+            )
+            if ($isKeyField -and $hasValue) {
+                $tmpAiBackup[$pname] = $pval
             }
-            Write-Host "[OK] User AI provider keys backed up safely." -ForegroundColor Green
+        }
+        if ($tmpAiBackup.Count -gt 0) {
+            $savedUserAiKeys = $tmpAiBackup
+            Write-Host "[OK] User AI provider keys backed up safely ($($savedUserAiKeys.Count) fields)." -ForegroundColor Green
         }
     } catch {}
 }
@@ -172,7 +180,7 @@ $manifestUrls = @(
     "https://raw.githubusercontent.com/songseyha1003-maker/skdtool.github/main/version.json?_cb=$cb"
 )
 $remoteVer = ""
-$targetVer = "2.0.7"
+$targetVer = "2.0.8"
 $updateUrl = "https://raw.githubusercontent.com/songseyha1003-maker/skdtool.github/main/SN_TOOL_UPDATE.zip?_cb=$cb"
 $expectedSha256 = ""
 
@@ -354,10 +362,17 @@ if ($licExisted -and (Test-Path $licBackupPath)) {
 if ($savedUserAiKeys -ne $null -and (Test-Path $aiCfgPath)) {
     try {
         $newAi = Get-Content -Path $aiCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ((-not $newAi.gemini_api_key) -and $savedUserAiKeys.gemini_api_key) { $newAi | Add-Member -NotePropertyName 'gemini_api_key' -NotePropertyValue $savedUserAiKeys.gemini_api_key -Force }
-        if ((-not $newAi.keys -or $newAi.keys.Count -eq 0) -and $savedUserAiKeys.keys) { $newAi | Add-Member -NotePropertyName 'keys' -NotePropertyValue $savedUserAiKeys.keys -Force }
-        if ((-not $newAi.keys_raw) -and $savedUserAiKeys.keys_raw) { $newAi | Add-Member -NotePropertyName 'keys_raw' -NotePropertyValue $savedUserAiKeys.keys_raw -Force }
-        if ((-not $newAi.nisay_api_key) -and $savedUserAiKeys.nisay_api_key) { $newAi | Add-Member -NotePropertyName 'nisay_api_key' -NotePropertyValue $savedUserAiKeys.nisay_api_key -Force }
+        foreach ($kv in $savedUserAiKeys.GetEnumerator()) {
+            $curVal = $null
+            if ($newAi.PSObject.Properties[$kv.Key]) { $curVal = $newAi.PSObject.Properties[$kv.Key].Value }
+            $curEmpty = ($null -eq $curVal) -or (
+                ($curVal -is [System.Array] -and $curVal.Count -eq 0) -or
+                (-not ($curVal -is [System.Array]) -and [string]::IsNullOrWhiteSpace([string]$curVal))
+            )
+            if ($curEmpty) {
+                $newAi | Add-Member -NotePropertyName $kv.Key -NotePropertyValue $kv.Value -Force
+            }
+        }
         Write-Utf8NoBom $aiCfgPath ($newAi | ConvertTo-Json -Depth 10)
         Write-Host "[OK] User AI provider keys preserved." -ForegroundColor Green
     } catch {}

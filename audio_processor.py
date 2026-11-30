@@ -242,16 +242,9 @@ def enhance_voice_clarity_studio(
     ]
     res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, **get_silent_kwargs())
     if res.returncode == 0 and temp_out.exists() and temp_out.stat().st_size > 100:
-        if output_path is None or str(output_path) == str(input_path):
-            if in_file.exists():
-                in_file.unlink(missing_ok=True)
-            temp_out.rename(in_file)
-            return str(in_file)
-        else:
-            if out_file.exists():
-                out_file.unlink(missing_ok=True)
-            temp_out.rename(out_file)
-            return str(out_file)
+        target_out = in_file if (output_path is None or str(output_path) == str(input_path)) else out_file
+        os.replace(str(temp_out), str(target_out))
+        return str(target_out)
     else:
         if temp_out.exists():
             temp_out.unlink(missing_ok=True)
@@ -440,11 +433,11 @@ def _probe_bgm_makeup_gain(bgm_path: str) -> float:
                 mean_db = float(line.split("mean_volume:")[1].split("dB")[0].strip())
             elif "max_volume:" in line:
                 max_db = float(line.split("max_volume:")[1].split("dB")[0].strip())
-        if mean_db is not None and mean_db < -24.0:
-            # Target around -21 dB mean bed, bounded safely below clipping (-2 dB max)
-            desired_gain = 10.0 ** (min(10.0, (-21.0 - mean_db)) / 20.0)
-            headroom_cap = 10.0 ** (max(0.0, (-2.0 - max_db)) / 20.0)
-            return max(1.0, min(3.0, desired_gain, headroom_cap))
+        if mean_db is not None and mean_db < -26.0:
+            # Cap makeup gain tightly at 1.25x so residual vocal room bleed is never amplified
+            desired_gain = 10.0 ** (min(4.0, (-24.0 - mean_db)) / 20.0)
+            headroom_cap = 10.0 ** (max(0.0, (-3.0 - max_db)) / 20.0)
+            return max(1.0, min(1.25, desired_gain, headroom_cap))
     except Exception:
         pass
     return 1.0
@@ -481,7 +474,7 @@ def mix_dubbed_audio(
     # Fast path skips redundant FFmpeg decode if TTS already verified success & valid file size
     valid_lines = []
     max_d_end = 0.0
-    from tts_engine import synthesize_via_google_khmer_api, is_valid_audible_audio
+    from tts_engine import recover_khmer_speech_sync, is_valid_audible_audio
     for idx, item in enumerate(dialogue_items):
         af = item.get("audio_file")
         af_path = Path(af) if af else None
@@ -492,7 +485,7 @@ def mix_dubbed_audio(
                 try:
                     v = item.get("voice") or "piseth"
                     rec_p = Path(output_mixed_path).parent / f"auto_recovered_{idx}_{os.urandom(3).hex()}.mp3"
-                    fixed_audio = synthesize_via_google_khmer_api(txt, v, str(rec_p))
+                    fixed_audio = recover_khmer_speech_sync(txt, v, str(rec_p))
                     if fixed_audio and is_valid_audible_audio(fixed_audio):
                         item["audio_file"] = fixed_audio
                         af = fixed_audio
@@ -528,28 +521,29 @@ def mix_dubbed_audio(
         orig_start_ms = max(0, int(orig_s * 1000))
         orig_end_ms = max(0, int(orig_e * 1000))
 
+        # Professional Film ADR Lip-Sync Anticipation Lead (computed before hard_limit so lines never overlap):
+        lip_sync_advance_ms = 130
+        min_start_bound = last_lead_end_ms + 30 if last_lead_end_ms > 0 else 0
+        start_ms = max(min_start_bound, orig_start_ms - lip_sync_advance_ms)
+
         mouth_dur_ms = max(300, orig_end_ms - orig_start_ms)
         if i + 1 < len(valid_lines):
             next_item = valid_lines[i + 1][1]
             next_orig_s = float(next_item.get("orig_start", next_item.get("start", 0.0)))
-            next_start_ms = max(0, int(next_orig_s * 1000))
-            hard_limit_ms = max(300, next_start_ms - orig_start_ms - 40)
+            next_start_ms = max(start_ms + 280, int(next_orig_s * 1000) - lip_sync_advance_ms)
+            hard_limit_ms = max(280, next_start_ms - start_ms - 40)
             target_window_ms = min(mouth_dur_ms + 80, hard_limit_ms)
         else:
             hard_limit_ms = mouth_dur_ms + 250
             target_window_ms = mouth_dur_ms + 80
 
-        # Professional Film ADR Lip-Sync Anticipation Lead:
-        lip_sync_advance_ms = 130
-        min_start_bound = last_lead_end_ms + 30 if last_lead_end_ms > 0 else 0
-        start_ms = max(min_start_bound, orig_start_ms - lip_sync_advance_ms)
-        last_lead_end_ms = start_ms + mouth_dur_ms
+        last_lead_end_ms = start_ms + min(mouth_dur_ms, hard_limit_ms)
 
         item["start"] = round(start_ms / 1000.0, 2)
         item["end"] = round((start_ms + mouth_dur_ms) / 1000.0, 2)
 
         pad_start = max(0, start_ms - 90)
-        pad_end = orig_end_ms + 220
+        pad_end = max(start_ms + mouth_dur_ms, orig_end_ms) + 220
         speech_intervals.append((pad_start, pad_end))
         prepared_lines.append({
             "idx": idx,
@@ -583,9 +577,9 @@ def mix_dubbed_audio(
     if has_valid_bgm and is_isolated_bgm:
         makeup_gain = _probe_bgm_makeup_gain(str(original_audio_path))
         bgm_nominal = user_bgm_vol * makeup_gain
-        # Smooth cinema music bed under Khmer speech instead of dead silence
-        bgm_ducked = bgm_nominal * 0.32 if dubbing_mode == "smart_bgm" else bgm_nominal * 0.25
-        gap_hold_ms = 900
+        # Gentle background music bed under Khmer speech (0.14x nominal prevents any vocal bleed)
+        bgm_ducked = bgm_nominal * 0.14 if dubbing_mode == "smart_bgm" else bgm_nominal * 0.10
+        gap_hold_ms = 1100
         fade_in_frames = max(1, int(0.150 * target_fr))   # 150ms smooth S-curve dip
         fade_out_frames = max(1, int(0.300 * target_fr))  # 300ms smooth S-curve swell
     else:
@@ -610,6 +604,9 @@ def mix_dubbed_audio(
                 merged_intervals.append([start, end])
 
     # 5. Start streaming FFmpeg MP3 Encoder process (Direct to output file)
+    import threading
+    from collections import deque
+
     enc_cmd = [
         get_ffmpeg_path(),
         "-nostdin",
@@ -628,6 +625,27 @@ def mix_dubbed_audio(
         stderr=subprocess.PIPE,
         **get_silent_kwargs()
     )
+
+    enc_stderr_tail = deque(maxlen=40)
+
+    def _drain_enc_stderr():
+        try:
+            if enc_proc.stderr:
+                for raw_line in iter(enc_proc.stderr.readline, b""):
+                    txt = raw_line.decode("utf-8", errors="replace").rstrip()
+                    if txt:
+                        enc_stderr_tail.append(txt)
+        except Exception:
+            pass
+        finally:
+            try:
+                if enc_proc.stderr:
+                    enc_proc.stderr.close()
+            except Exception:
+                pass
+
+    enc_stderr_thread = threading.Thread(target=_drain_enc_stderr, daemon=True)
+    enc_stderr_thread.start()
 
     # 6. Start streaming FFmpeg BGM Decoder process if BGM is enabled
     bgm_proc = None
@@ -661,6 +679,7 @@ def mix_dubbed_audio(
     # Cache loaded audio for current window (transient, max 2-3 lines in RAM at any time)
     active_segments = []
 
+    enc_returncode = None
     try:
         while cur_sample < total_samples:
             n_frames = min(chunk_frames, total_samples - cur_sample)
@@ -818,23 +837,38 @@ def mix_dubbed_audio(
             cur_sample += n_frames
 
     finally:
-        if enc_proc and enc_proc.stdin:
+        if enc_proc:
+            if enc_proc.stdin:
+                try:
+                    enc_proc.stdin.close()
+                except Exception:
+                    pass
             try:
-                enc_proc.stdin.close()
+                enc_returncode = enc_proc.wait(timeout=180)
             except Exception:
-                pass
-            try:
-                enc_proc.wait(timeout=180)
-            except Exception:
-                enc_proc.kill()
+                try:
+                    enc_proc.kill()
+                    enc_proc.wait(timeout=5)
+                except Exception:
+                    pass
+            if enc_stderr_thread:
+                enc_stderr_thread.join(timeout=2.0)
 
         if bgm_proc:
+            if bgm_proc.stdout:
+                try:
+                    bgm_proc.stdout.close()
+                except Exception:
+                    pass
             try:
                 bgm_proc.kill()
+                bgm_proc.wait(timeout=5)
             except Exception:
                 pass
 
-    if not out_p.exists() or out_p.stat().st_size < 1000:
-        raise RuntimeError("Final audio mixing failed: Output audio file is missing or empty.")
+    if (enc_returncode not in (None, 0)) or not out_p.exists() or out_p.stat().st_size < 1000:
+        tail_msg = " | ".join(list(enc_stderr_tail)[-5:]) if enc_stderr_tail else ""
+        detail = f" ({tail_msg})" if tail_msg else ""
+        raise RuntimeError(f"Final audio mixing failed: Output audio file is missing or empty{detail}.")
 
     return str(out_p)

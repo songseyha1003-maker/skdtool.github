@@ -121,7 +121,6 @@ def decrypt_payload(b64_str: str) -> Optional[Dict[str, Any]]:
 _LANG_MAP: Dict[str, str] = {}
 
 def _get_drama_language(short_play_id: int) -> str:
-    global _LANG_MAP
     sp_str = str(short_play_id)
     if not _LANG_MAP:
         all_dramas_path = _resolve_data_path("shortmax_all_dramas.json")
