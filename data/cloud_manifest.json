@@ -7,6 +7,6 @@
   "release_notes": "• 🔄 Universal 6-Engine Auto-Updater (PyPI SHA-256 + Smoke-Test + Auto-Rollback): Automatically updates edge-tts, yt-dlp, certifi, faster-whisper, imageio-ffmpeg, and google-genai in the background with cryptographic verification, sandboxed smoke-testing, busy-safe deferral, and multi-step auto-rollback.\n• 🎙️ Upgraded TTS Voice Engine v7.4.2 (edge-tts 7.4.2): Bundles Microsoft Edge-TTS 7.4.2 with WebSocket retry/timeout resilience & automatic Google Khmer Neural failover for reliable Piseth & Sreymom dubbing.\n• ⚡ Upgraded Core Media & AI Stack: Bundled yt-dlp 2026.11.23, certifi 2026.11.20, faster-whisper 1.2.1, google-genai 3.6.1, and FFmpeg 9.0.2 compatibility (rubberband, loudnorm, atempo).\n• 🎬 Background Live VOD Catalog Auto-Sync & System Runtime APIs: Refreshes live short-drama catalogs automatically and adds /api/system/runtime-updates/* endpoints.",
   "download_url": "https://raw.githubusercontent.com/songseyha1003-maker/skdtool.github/main/SN_TOOL_UPDATE.zip",
   "channel": "stable",
-  "sha256": "128021407fd4fce8a46dbf2e8ca00216a328a73235080f5879dfbe3b1a8e667c",
-  "size_bytes": 51945808
+  "sha256": "ab9eedd99857ee8f5bdf2d71e1af8396785b0b0123a5eabe25dabbf5350eb67f",
+  "size_bytes": 51948001
 }

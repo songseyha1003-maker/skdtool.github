@@ -10,6 +10,7 @@ import sys
 import sqlite3
 import json
 import time
+import threading
 import tempfile
 import random
 import urllib.request
@@ -156,6 +157,7 @@ POSTER_FALLBACK_POOL = [
 _DB_INITIALIZED = False
 _DB_READONLY = False
 _MIRROR_DB_PATH: Optional[Path] = None
+_DB_INIT_LOCK = threading.RLock()
 
 
 def _get_writable_mirror_db_path() -> Path:
@@ -209,31 +211,79 @@ def get_db_connection() -> sqlite3.Connection:
 def ensure_db_initialized():
     """Ensure database and mirror cache exist cleanly even when installed in read-only Program Files."""
     global _DB_INITIALIZED, _DB_READONLY, _MIRROR_DB_PATH
-    if _DB_INITIALIZED and (DB_PATH.exists() or (_MIRROR_DB_PATH and _MIRROR_DB_PATH.exists())):
-        return
+    with _DB_INIT_LOCK:
+        if _DB_INITIALIZED and (DB_PATH.exists() or (_MIRROR_DB_PATH and _MIRROR_DB_PATH.exists())):
+            return
 
-    can_write_main = False
-    try:
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        test_conn = sqlite3.connect(str(DB_PATH), timeout=5)
-        test_conn.execute("CREATE TABLE IF NOT EXISTS _wr_probe (x INTEGER)")
-        test_conn.execute("DROP TABLE IF EXISTS _wr_probe")
-        test_conn.commit()
-        test_conn.close()
-        can_write_main = True
-    except Exception:
+        # Clean up orphaned WAL/SHM only if main DB isn't healthy, and detect corrupt main DB
         can_write_main = False
+        db_corrupt = False
+        try:
+            DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            test_conn = sqlite3.connect(str(DB_PATH), timeout=5)
+            try:
+                qc = test_conn.execute("PRAGMA quick_check(1)").fetchone()
+                if qc and str(qc[0]).lower() != "ok":
+                    db_corrupt = True
+                if not db_corrupt:
+                    test_conn.execute("CREATE TABLE IF NOT EXISTS _wr_probe (x INTEGER)")
+                    test_conn.execute("DROP TABLE IF EXISTS _wr_probe")
+                    test_conn.commit()
+                    can_write_main = True
+            finally:
+                test_conn.close()
+        except sqlite3.DatabaseError:
+            db_corrupt = True
+            can_write_main = False
+        except Exception:
+            can_write_main = False
 
-    if not can_write_main:
-        _DB_READONLY = True
-        _MIRROR_DB_PATH = _get_writable_mirror_db_path()
-    else:
-        _DB_READONLY = False
-        _MIRROR_DB_PATH = None
+        if db_corrupt:
+            # Attempt safe recovery from _internal/data/hongguo_catalog.db if present
+            try:
+                app_dir = Path(os.path.dirname(sys.executable)) if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+                fallback_db = app_dir / "_internal" / "data" / "hongguo_catalog.db"
+                if fallback_db.is_file() and fallback_db.resolve() != DB_PATH.resolve():
+                    fc = sqlite3.connect(str(fallback_db), timeout=5)
+                    fqc = fc.execute("PRAGMA quick_check(1)").fetchone()
+                    fc.close()
+                    if fqc and str(fqc[0]).lower() == "ok":
+                        import shutil
+                        for suf in ("-wal", "-shm"):
+                            Path(str(DB_PATH) + suf).unlink(missing_ok=True)
+                        tmp_fix = DB_PATH.with_suffix(".db.heal_tmp")
+                        shutil.copy2(fallback_db, tmp_fix)
+                        os.replace(str(tmp_fix), str(DB_PATH))
+                        tc2 = sqlite3.connect(str(DB_PATH), timeout=5)
+                        tc2.execute("CREATE TABLE IF NOT EXISTS _wr_probe (x INTEGER)")
+                        tc2.execute("DROP TABLE IF EXISTS _wr_probe")
+                        tc2.commit()
+                        tc2.close()
+                        can_write_main = True
+                        db_corrupt = False
+                        print("[HongguoDB] Recovered corrupted hongguo_catalog.db from _internal backup.")
+            except Exception as heal_err:
+                print(f"[HongguoDB] Auto-heal warning: {heal_err}")
 
-    conn = _open_conn_raw()
-    cur = conn.cursor()
-    mp = _m_prefix()
+        if not can_write_main:
+            _DB_READONLY = True
+            _MIRROR_DB_PATH = _get_writable_mirror_db_path()
+        else:
+            _DB_READONLY = False
+            _MIRROR_DB_PATH = None
+
+        conn = _open_conn_raw()
+        cur = conn.cursor()
+        mp = _m_prefix()
+
+        try:
+            _ensure_db_initialized_body(conn, cur, mp)
+        finally:
+            conn.close()
+        _DB_INITIALIZED = True
+
+
+def _ensure_db_initialized_body(conn: sqlite3.Connection, cur: sqlite3.Cursor, mp: str) -> None:
 
     if not _DB_READONLY:
         cur.execute("""
@@ -471,7 +521,7 @@ def ensure_db_initialized():
             print(f"[HongguoDB] ReelShort seed check warning: {e}")
 
     # Verify large platform catalogs and run optional seeder scripts cleanly if below threshold
-    if not _DB_READONLY:
+    if not _DB_READONLY and not getattr(sys, "frozen", False):
         import subprocess
         catalog_thresholds = [
             ("FreeReels", "freereels", 70000, "seed_freereels_70000.py", False),
@@ -501,9 +551,6 @@ def ensure_db_initialized():
     cur.execute(f"SELECT count(*) FROM {mp}hongguo_playable_ids")
     if added_mirrors > 0 or cur.fetchone()[0] == 0:
         _rebuild_hongguo_playable_index(conn)
-
-    conn.close()
-    _DB_INITIALIZED = True
 
 
 def _seed_verified_mirrors_from_cache(conn: sqlite3.Connection) -> int:

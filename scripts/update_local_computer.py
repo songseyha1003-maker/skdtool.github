@@ -172,9 +172,34 @@ def main():
 
         for df in data_files:
             src = base_dir / "data" / df
-            if src.exists():
-                shutil.copy2(src, t_data / df)
-                shutil.copy2(src, t_int_data / df)
+            if not src.exists():
+                continue
+            for dst_dir in (t_data, t_int_data):
+                dst_p = dst_dir / df
+                if df.endswith(".db"):
+                    # Safely sync SQLite databases without leaving mismatched -wal/-shm journals
+                    try:
+                        import sqlite3 as _sq
+                        need_copy = True
+                        if dst_p.is_file() and dst_p.stat().st_size == src.stat().st_size:
+                            try:
+                                _c = _sq.connect(str(dst_p), timeout=2)
+                                _qc = _c.execute("PRAGMA quick_check(1)").fetchone()
+                                _c.close()
+                                if _qc and str(_qc[0]).lower() == "ok":
+                                    need_copy = False
+                            except Exception:
+                                need_copy = True
+                        if need_copy:
+                            tmp_db = dst_p.with_suffix(".db.sync_tmp")
+                            shutil.copy2(src, tmp_db)
+                            for suf in ("-wal", "-shm"):
+                                Path(str(dst_p) + suf).unlink(missing_ok=True)
+                            os.replace(str(tmp_db), str(dst_p))
+                    except Exception as _db_err:
+                        print(f"  [!] Note syncing DB {dst_p}: {_db_err}")
+                else:
+                    shutil.copy2(src, dst_p)
 
         if preserved_ai and target_ai_path.exists():
             try:
