@@ -68,7 +68,7 @@ def fetch_latest_manifest() -> Tuple[str, str, str]:
                         return ver, dl_url, sha
         except Exception:
             continue
-    return "2.0.8", OFFICIAL_UPDATE_ZIP_URL, ""
+    return "2.1.0", OFFICIAL_UPDATE_ZIP_URL, ""
 
 
 def _sha256_file(path: Path) -> str:

@@ -1,4 +1,4 @@
-# SN TOOL - Universal PowerShell Client Updater (v2.0.8+)
+# SN TOOL - Universal PowerShell Client Updater (v2.1.0+)
 # Preserves license.key & user AI provider keys, verifies SHA-256, and updates cleanly.
 # Can be run locally OR via 1-line web command: irm <url> | iex
 
@@ -180,7 +180,7 @@ $manifestUrls = @(
     "https://raw.githubusercontent.com/songseyha1003-maker/skdtool.github/main/version.json?_cb=$cb"
 )
 $remoteVer = ""
-$targetVer = "2.0.8"
+$targetVer = "2.1.0"
 $updateUrl = "https://raw.githubusercontent.com/songseyha1003-maker/skdtool.github/main/SN_TOOL_UPDATE.zip?_cb=$cb"
 $expectedSha256 = ""
 

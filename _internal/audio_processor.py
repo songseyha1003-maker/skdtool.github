@@ -1,12 +1,22 @@
 """
 Audio Processor Engine: Audio Extraction, Time Alignment, Waveform Generation, and Smart BGM Audio Ducking
 """
-import os
+import glob
+import importlib
 import io
 import math
+import os
 import subprocess
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+
+_FFMPEG_RT_SOURCE = "environment"
+try:
+    from runtime_auto_updater import boot_activate_and_import, register_package_callbacks
+    boot_activate_and_import("certifi")
+    _, _FFMPEG_RT_SOURCE, _ = boot_activate_and_import("imageio_ffmpeg")
+except Exception:
+    pass
 
 try:
     import imageio_ffmpeg
@@ -16,6 +26,35 @@ try:
         os.environ["PATH"] = FFMPEG_DIR + os.pathsep + os.environ.get("PATH", "")
 except Exception:
     FFMPEG_EXE = "ffmpeg"
+
+
+def refresh_ffmpeg_path(new_dir: Optional[Path] = None, _version: str = "") -> str:
+    """Re-bind FFMPEG_EXE and pydub converter cleanly after an imageio_ffmpeg runtime update."""
+    global FFMPEG_EXE
+    try:
+        mod = importlib.import_module("imageio_ffmpeg")
+        exe = mod.get_ffmpeg_exe()
+        if exe and os.path.exists(exe):
+            FFMPEG_EXE = exe
+            ff_dir = os.path.dirname(exe)
+            if ff_dir not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = ff_dir + os.pathsep + os.environ.get("PATH", "")
+            try:
+                import pydub as _pd
+                _pd.AudioSegment.converter = FFMPEG_EXE
+                _pd.AudioSegment.ffmpeg = FFMPEG_EXE
+            except Exception:
+                pass
+            return FFMPEG_EXE
+    except Exception:
+        pass
+    return get_ffmpeg_path()
+
+
+try:
+    register_package_callbacks("imageio_ffmpeg", on_activated=refresh_ffmpeg_path)
+except Exception:
+    pass
 
 import pydub
 from pydub import AudioSegment
@@ -116,13 +155,16 @@ def get_ffmpeg_path() -> str:
     for base in app_dirs:
         if not base:
             continue
-        candidates = [
-            os.path.join(base, "imageio_ffmpeg", "binaries", "ffmpeg-win-x86_64-v7.1.exe"),
-            os.path.join(base, "imageio_ffmpeg", "binaries", "ffmpeg.exe"),
-            os.path.join(base, "_internal", "imageio_ffmpeg", "binaries", "ffmpeg-win-x86_64-v7.1.exe"),
-            os.path.join(base, "_internal", "imageio_ffmpeg", "binaries", "ffmpeg.exe"),
-            os.path.join(base, "ffmpeg.exe"),
-        ]
+        candidates = []
+        for sub_root in (
+            os.path.join(base, "data", "runtime_packages", "imageio_ffmpeg", "current", "imageio_ffmpeg", "binaries"),
+            os.path.join(base, "imageio_ffmpeg", "binaries"),
+            os.path.join(base, "_internal", "imageio_ffmpeg", "binaries"),
+        ):
+            if os.path.isdir(sub_root):
+                candidates.extend(sorted(glob.glob(os.path.join(sub_root, "ffmpeg-win-x86_64-*.exe")), reverse=True))
+                candidates.append(os.path.join(sub_root, "ffmpeg.exe"))
+        candidates.append(os.path.join(base, "ffmpeg.exe"))
         for c in candidates:
             if os.path.exists(c):
                 FFMPEG_EXE = c

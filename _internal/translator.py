@@ -23,12 +23,40 @@ if hasattr(sys.stderr, "reconfigure"):
     except Exception:
         pass
 
-try:
-    from google import genai
-    from google.genai import types
+import importlib
+
+def _load_google_genai():
+    global genai, types, GENAI_AVAILABLE
+    from google import genai as _g
+    from google.genai import types as _t
+    genai = _g
+    types = _t
     GENAI_AVAILABLE = True
-except ImportError:
-    GENAI_AVAILABLE = False
+
+
+try:
+    from runtime_auto_updater import boot_activate_and_import, register_package_callbacks
+    boot_activate_and_import("google_genai", import_fn=_load_google_genai)
+except Exception:
+    try:
+        _load_google_genai()
+    except ImportError:
+        genai = None
+        types = None
+        GENAI_AVAILABLE = False
+
+
+def _on_google_genai_activated(_pkg_dir=None, _ver_str: str = "") -> None:
+    try:
+        _load_google_genai()
+    except Exception:
+        pass
+
+
+try:
+    register_package_callbacks("google_genai", on_activated=_on_google_genai_activated)
+except Exception:
+    pass
 
 try:
     from nisay_translate import (

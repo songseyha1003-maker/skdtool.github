@@ -43,7 +43,31 @@ if hasattr(sys.stderr, "reconfigure"):
     except Exception:
         pass
 import difflib
+import importlib
+
+try:
+    from runtime_auto_updater import boot_activate_and_import, register_package_callbacks
+    boot_activate_and_import("certifi")
+    boot_activate_and_import("yt_dlp")
+except Exception:
+    pass
+
 import yt_dlp
+
+
+def _on_yt_dlp_activated(_pkg_dir=None, _ver_str: str = "") -> None:
+    global yt_dlp
+    try:
+        yt_dlp = importlib.import_module("yt_dlp")
+    except Exception:
+        pass
+
+
+try:
+    register_package_callbacks("yt_dlp", on_activated=_on_yt_dlp_activated)
+except Exception:
+    pass
+
 from audio_processor import get_ffmpeg_path, get_silent_kwargs
 
 # Ensure root takes strict precedence over data/ so root hongguo_db always wins on client PCs

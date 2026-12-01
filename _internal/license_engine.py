@@ -2728,7 +2728,7 @@ def send_cloud_heartbeat_async(license_key: str, hwid: Optional[str] = None, cli
         try:
             import urllib.request
             client_hwid = hwid or get_machine_hwid()
-            app_ver = "2.0.6"
+            app_ver = "2.1.0"
             try:
                 from update import get_local_version
                 app_ver = get_local_version()

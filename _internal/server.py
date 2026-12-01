@@ -62,7 +62,24 @@ def handle_unexpected_server_error(e):
     }), 500
 
 # Core Studio Modules & Engines
-from tts_engine import get_available_voices, synthesize_khmer_speech
+from tts_engine import (
+    get_available_voices,
+    synthesize_khmer_speech,
+    start_tts_auto_updater,
+    check_tts_auto_update_now,
+    get_tts_runtime_info,
+)
+try:
+    from runtime_auto_updater import (
+        check_and_update_all_runtime_packages,
+        check_and_update_package,
+        get_all_runtime_status,
+        start_background_runtime_auto_updates,
+        rollback_runtime_package,
+    )
+    _RUNTIME_AUTO_UPDATER_AVAILABLE = True
+except Exception:
+    _RUNTIME_AUTO_UPDATER_AVAILABLE = False
 from translator import DramaTranslator, parse_srt_content
 from pipeline import ProjectManager, SAMPLE_DRAMAS
 from audio_processor import (
@@ -122,7 +139,40 @@ from update import (
     apply_zip_download_update
 )
 
+def _start_background_vod_catalog_sync(delay_sec: float = 15.0) -> None:
+    """Silently refresh live Hongguo VOD short drama catalog at most once every 6 hours."""
+    def _worker():
+        time.sleep(delay_sec)
+        try:
+            sync_meta = Path("data/runtime_packages/.vod_sync_ts.json")
+            sync_meta.parent.mkdir(parents=True, exist_ok=True)
+            now_ts = time.time()
+            if sync_meta.is_file():
+                try:
+                    prev_ts = float(json.loads(sync_meta.read_text(encoding="utf-8")).get("last_sync_ts") or 0.0)
+                    if (now_ts - prev_ts) < 6 * 3600:
+                        return
+                except Exception:
+                    pass
+            res = hongguo_db.sync_live_vod_short_dramas(max_pages=2)
+            if res.get("ok"):
+                sync_meta.write_text(json.dumps({"last_sync_ts": now_ts, **res}, indent=2), encoding="utf-8")
+                print(
+                    f"[Catalog Auto-Sync] Hongguo live VOD synced ({res.get('synced_items', 0)} items, "
+                    f"+{res.get('new_catalog_dramas', 0)} new)."
+                )
+        except Exception as _vod_err:
+            print(f"[Catalog Auto-Sync] Note: {_vod_err}")
+
+    threading.Thread(target=_worker, name="CatalogAutoSync", daemon=True).start()
+
+
 pm = ProjectManager()
+if _RUNTIME_AUTO_UPDATER_AVAILABLE:
+    start_background_runtime_auto_updates(delay_sec=4.0)
+else:
+    start_tts_auto_updater(delay_sec=4.0)
+_start_background_vod_catalog_sync(delay_sec=15.0)
 
 Path("static").mkdir(parents=True, exist_ok=True)
 Path("data/uploads").mkdir(parents=True, exist_ok=True)
@@ -332,7 +382,49 @@ def favicon():
 
 @app.route("/api/voices", methods=["GET"])
 def get_voices():
-    return jsonify({"voices": get_available_voices()})
+    return jsonify({"voices": get_available_voices(), "tts_runtime": get_tts_runtime_info()})
+
+
+@app.route("/api/voices/auto-update/status", methods=["GET"])
+def get_tts_auto_update_status_endpoint():
+    return jsonify({"success": True, **get_tts_runtime_info()})
+
+
+@app.route("/api/voices/auto-update/check", methods=["POST"])
+def trigger_tts_auto_update_endpoint():
+    data = request.get_json(silent=True) or {}
+    force = bool(data.get("force", True))
+    try:
+        res = check_tts_auto_update_now(force=force)
+        return jsonify({"success": bool(res.get("success", False)), **res, "tts_runtime": get_tts_runtime_info()})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/system/runtime-updates/status", methods=["GET"])
+def get_system_runtime_updates_status_endpoint():
+    if not _RUNTIME_AUTO_UPDATER_AVAILABLE:
+        return jsonify({"success": False, "error": "runtime_auto_updater unavailable"}), 503
+    return jsonify({"success": True, **get_all_runtime_status()})
+
+
+@app.route("/api/system/runtime-updates/check", methods=["POST"])
+def trigger_system_runtime_updates_check_endpoint():
+    if not _RUNTIME_AUTO_UPDATER_AVAILABLE:
+        return jsonify({"success": False, "error": "runtime_auto_updater unavailable"}), 503
+    data = request.get_json(silent=True) or {}
+    force = bool(data.get("force", True))
+    pkg = data.get("package")
+    try:
+        if isinstance(pkg, str) and pkg.strip():
+            res = check_and_update_all_runtime_packages(force=force, packages=[pkg.strip()])
+        elif isinstance(pkg, list):
+            res = check_and_update_all_runtime_packages(force=force, packages=[str(x).strip() for x in pkg if str(x).strip()])
+        else:
+            res = check_and_update_all_runtime_packages(force=force)
+        return jsonify({"success": True, **res, "runtime_status": get_all_runtime_status()})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 
 @app.route("/api/voices/preview", methods=["POST"])
@@ -1213,7 +1305,7 @@ def license_status_endpoint():
         from update import get_local_version
         info["app_version"] = get_local_version()
     except Exception:
-        info["app_version"] = "2.0.6"
+        info["app_version"] = "2.1.0"
 
     cfg_path = get_data_file("license_config.json")
     if cfg_path.exists():

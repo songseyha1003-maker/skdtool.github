@@ -18,7 +18,7 @@ from pathlib import Path
 CLIENT_RUNTIME_PY = [
     "server.py", "desktop_app.py", "downloader.py", "pipeline.py",
     "batch_engine.py", "video_processor.py", "audio_processor.py",
-    "translator.py", "tts_engine.py", "stt_engine.py", "vocal_remover.py",
+    "translator.py", "tts_engine.py", "tts_auto_updater.py", "runtime_auto_updater.py", "stt_engine.py", "vocal_remover.py",
     "license_engine.py", "hongguo_service.py", "hongguo_db.py",
     "shortmax_service.py", "reelshort_service.py", "recap_engine.py",
     "series_memory.py", "subtitle_styler.py", "translate_video.py",
@@ -35,7 +35,7 @@ CLIENT_SCRIPTS = [
     "create_shortcut.ps1", "update_client.py", "client_updater.ps1", "hg_cli_runner.py"
 ]
 
-EXCLUDED_DATA_DIRS = {"uploads", "exports", "cache", "projects", "series_bibles", "__pycache__"}
+EXCLUDED_DATA_DIRS = {"uploads", "exports", "cache", "projects", "series_bibles", "tts_runtime", "runtime_packages", "__pycache__"}
 EXCLUDED_DATA_FILES = {
     "admin_private_key.pem",
     ".sys_anchor",
@@ -86,7 +86,9 @@ def _verify_packaged_zip(zip_path: Path) -> None:
         for name in zf.namelist():
             norm = name.replace("\\", "/").lower()
             base_name = norm.rsplit("/", 1)[-1]
-            if base_name in FORBIDDEN_ZIP_NAMES or base_name.endswith((".pem", ".key")):
+            if base_name in FORBIDDEN_ZIP_NAMES or (
+                base_name.endswith((".pem", ".key")) and norm != "_internal/certifi/cacert.pem"
+            ):
                 raise RuntimeError(f"Forbidden private/admin entry in OTA archive: {name}")
             if norm == "data/ai_provider_config.json":
                 bundled_cfg = json.loads(zf.read(name).decode("utf-8"))
@@ -233,9 +235,28 @@ def package_update_zip(base_dir: Path | None = None) -> Path:
                 if s_file.exists():
                     zf.write(s_file, f"scripts/{s_name}")
 
-            # 6. _internal compiled .pyc and version.json
+            # 6. _internal compiled .pyc, pure-Python runtime engines, and version.json
             for pyc_f in pyc_dir.glob("*.pyc"):
                 zf.write(pyc_f, f"_internal/{pyc_f.name}")
+            try:
+                sys.path.insert(0, str(base_dir))
+                from runtime_auto_updater import iter_runtime_sync_packages
+                for _mod_name, _rel_parts, _exts, _skip_dirs, _pkg_dir, _ver in iter_runtime_sync_packages(include_binary_packages=False):
+                    bundled_cnt = 0
+                    rel_prefix = "/".join(_rel_parts)
+                    for _fp in sorted(_pkg_dir.rglob("*")):
+                        if not _fp.is_file():
+                            continue
+                        _rel_inside = _fp.relative_to(_pkg_dir)
+                        if any(part in ("__pycache__", *_skip_dirs) for part in _rel_inside.parts):
+                            continue
+                        if not any(_fp.name.lower().endswith(_e) for _e in _exts):
+                            continue
+                        zf.write(_fp, f"_internal/{rel_prefix}/{_rel_inside.as_posix()}")
+                        bundled_cnt += 1
+                    print(f"[OK] Bundled {_mod_name} v{_ver} ({bundled_cnt} files) into _internal/{rel_prefix}/")
+            except Exception as rt_err:
+                print(f"[!] Warning bundling runtime engines into OTA archive: {rt_err}")
             vjson = base_dir / "version.json"
             if vjson.exists():
                 zf.write(vjson, "_internal/version.json")

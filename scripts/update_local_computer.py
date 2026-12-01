@@ -31,7 +31,7 @@ def main():
     installed_d = Path(r"D:\SN_TOOL")
 
     v_file = base_dir / "version.json"
-    target_ver = "2.0.8"
+    target_ver = "2.1.0"
     if v_file.exists():
         try:
             target_ver = str(json.loads(v_file.read_text(encoding="utf-8")).get("version") or target_ver)
@@ -64,7 +64,7 @@ def main():
     python_modules = [
         "server.py", "desktop_app.py", "downloader.py", "pipeline.py",
         "batch_engine.py", "video_processor.py", "audio_processor.py",
-        "translator.py", "tts_engine.py", "stt_engine.py", "vocal_remover.py",
+        "translator.py", "tts_engine.py", "tts_auto_updater.py", "runtime_auto_updater.py", "stt_engine.py", "vocal_remover.py",
         "license_engine.py", "hongguo_service.py", "hongguo_db.py",
         "shortmax_service.py", "reelshort_service.py", "recap_engine.py",
         "series_memory.py", "subtitle_styler.py", "translate_video.py",
@@ -89,6 +89,35 @@ def main():
                     pass
 
     print(f"  [OK] Updated {len(python_modules)} Python modules (both .py and .pyc)")
+
+    # 1b. Sync upgraded runtime pure-Python & data packages into target _internal/
+    try:
+        if str(base_dir) not in sys.path:
+            sys.path.insert(0, str(base_dir))
+        from runtime_auto_updater import iter_runtime_sync_packages
+        for _mod_name, _rel_parts, _exts, _skip_dirs, _pkg_dir, _ver in iter_runtime_sync_packages(include_binary_packages=True):
+            try:
+                for _, int_d in targets:
+                    _dst = int_d.joinpath(*_rel_parts)
+                    if _dst.exists():
+                        shutil.rmtree(_dst, ignore_errors=True)
+                    _dst.mkdir(parents=True, exist_ok=True)
+                    for _fp in _pkg_dir.rglob("*"):
+                        if not _fp.is_file():
+                            continue
+                        _rel_inside = _fp.relative_to(_pkg_dir)
+                        if any(part in ("__pycache__", *_skip_dirs) for part in _rel_inside.parts):
+                            continue
+                        if not any(_fp.name.lower().endswith(_e) for _e in _exts):
+                            continue
+                        _out = _dst / _rel_inside
+                        _out.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(_fp, _out)
+                print(f"  [OK] Synced {_mod_name} v{_ver} -> _internal/{'/'.join(_rel_parts)}")
+            except Exception as _sync_err:
+                print(f"  [!] Note syncing {_mod_name}: {_sync_err}")
+    except Exception as _imp_err:
+        print(f"  [!] Note loading runtime_auto_updater sync specs: {_imp_err}")
 
     # 2. Update Version & Configs
     print("\n[*] Updating version metadata & launcher configs...")
@@ -120,7 +149,7 @@ def main():
         "ai_provider_config.json", "update_config.json", "cloud_manifest.json", "story_config.json",
         "drama_dictionary.json", "hongguo_db.py", "shortmax_all_dramas.json",
         "reelshort_all_dramas.json", "ai_dramas_streams.json", "license_keys_online.json",
-        "revoked_keys.json", "hongguo_catalog.db"
+        "revoked_keys.json", "hongguo_catalog.db", ".core_manifest.sig"
     ]
     for root_d, int_d in targets:
         t_data = root_d / "data"
@@ -185,8 +214,15 @@ def main():
                 shutil.copy2(ws_lic, lic_file)
                 print(f"\n[OK] Copied license.key from workspace: {lic_file}")
 
-    # 7. Refresh SN_TOOL.exe and SN_TOOL.exe.bak
+    # 7. Refresh SN_TOOL.exe, SN_TOOL.exe.bak, and local SN_TOOL_UPDATE.zip mirror
     for root_d, _ in targets:
+        upd_zip_src = base_dir / "SN_TOOL_UPDATE.zip"
+        if upd_zip_src.exists() and upd_zip_src.parent != root_d:
+            try:
+                shutil.copy2(upd_zip_src, root_d / "SN_TOOL_UPDATE.zip")
+                print(f"[OK] Synced offline OTA archive: {root_d / 'SN_TOOL_UPDATE.zip'}")
+            except Exception:
+                pass
         exe_path = root_d / "SN_TOOL.exe"
         dist_exe = base_dir / "dist" / "SN_TOOL" / "SN_TOOL.exe"
         try:

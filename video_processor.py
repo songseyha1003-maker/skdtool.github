@@ -117,14 +117,14 @@ def render_dubbed_video(
     output_video_path: str,
     dialogues: Optional[List[Dict[str, Any]]] = None,
     burn_subtitles: bool = False,
-    aspect_ratio: str = "16:9",  # "16:9" or "9:16"
+    aspect_ratio: str = "original",  # "original", "16:9", or "9:16"
     watermark_text: Optional[str] = None,
     overlay_config: Optional[Dict[str, Any]] = None,
     temp_dir: str = "cache/temp"
 ) -> str:
     """
-    Render final dubbed video with new audio, subtitle burning, vertical 9:16 aspect ratio framing, 
-    interactive Logo watermark overlay, and interactive Blur mask box.
+    Render final dubbed video with new audio, subtitle burning, optional 9:16/16:9 re-framing
+    (or preserving original aspect ratio by default), Logo watermark overlay, and Blur mask box.
     """
     out_p = Path(output_video_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -155,10 +155,17 @@ def render_dubbed_video(
     w = w or 1920
     h = h or 1080
     is_already_vertical = (w < h)
+    norm_ar = str(aspect_ratio or "original").strip().lower()
+    needs_reframe_9_16 = (norm_ar == "9:16" and not is_already_vertical)
+    needs_reframe_16_9 = (norm_ar == "16:9" and is_already_vertical)
 
     # 3. Phase 1 Turbo Optimization: Lossless Stream Copy Mode (1-2 seconds per episode!)
-    # Only if NO subtitles, NO watermark, NO logo, NO blur, NO text, NO lower third, and no 9:16 framing needed
-    can_use_stream_copy = (not sub_active) and (not watermark_text) and (not logo_active) and (not blur_active) and (not text_active) and (not lt_active) and (is_already_vertical or aspect_ratio != "9:16")
+    # Only if NO subtitles, NO watermark, NO logo, NO blur, NO text, NO lower third, and no re-framing needed
+    can_use_stream_copy = (
+        (not sub_active) and (not watermark_text) and (not logo_active)
+        and (not blur_active) and (not text_active) and (not lt_active)
+        and (not needs_reframe_9_16) and (not needs_reframe_16_9)
+    )
     if can_use_stream_copy:
         fast_cmd = [
             get_ffmpeg_path(),
@@ -218,13 +225,23 @@ def render_dubbed_video(
 
     # 6. Determine target dimensions & base video layout
     filter_parts = []
-    if aspect_ratio == "9:16" and not is_already_vertical:
+    if needs_reframe_9_16:
         target_w = 1080
         target_h = 1920
         filter_parts.append(
             "[0:v]split[bg][fg];"
             "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=12:1[bg_blur];"
             "[fg]scale=1080:-2[fg_scaled];"
+            "[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2[v_base]"
+        )
+        current_v = "[v_base]"
+    elif needs_reframe_16_9:
+        target_w = 1920
+        target_h = 1080
+        filter_parts.append(
+            "[0:v]split[bg][fg];"
+            "[bg]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,boxblur=12:1[bg_blur];"
+            "[fg]scale=-2:1080[fg_scaled];"
             "[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2[v_base]"
         )
         current_v = "[v_base]"

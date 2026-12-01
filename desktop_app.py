@@ -111,16 +111,31 @@ if getattr(sys, 'frozen', False):
             "hongguo_db", "shortmax_service", "reelshort_service", "vocal_remover",
             "license_engine", "update", "disk_cleaner", "batch_engine", "series_memory",
             "recap_engine", "subtitle_styler", "translate_video",
-            "nisay_transcribe", "nisay_translate"
+            "nisay_transcribe", "nisay_translate", "tts_auto_updater", "runtime_auto_updater",
+            "edge_tts", "yt_dlp", "certifi", "faster_whisper", "imageio_ffmpeg",
+            "google.genai", "httpx2", "httpcore2", "truststore",
         }
+        _dotted_intercepted = tuple(p for p in _intercepted if "." in p)
 
         @classmethod
         def find_spec(cls, fullname, path=None, target=None):
             top_pkg = fullname.split(".")[0] if "." in fullname else fullname
-            if top_pkg in cls._intercepted:
+            if (
+                top_pkg in cls._intercepted
+                or fullname in cls._intercepted
+                or any(fullname.startswith(p + ".") for p in cls._dotted_intercepted)
+            ):
                 # Search disk locations (APP_DIR first, then _internal)
                 for search_dir in [APP_DIR, APP_DIR / "_internal"]:
                     rel_parts = fullname.split(".")
+                    pkg_dir = search_dir.joinpath(*rel_parts)
+                    # 0. Package directory (__init__.py / __init__.pyc)
+                    for init_name in ("__init__.py", "__init__.pyc"):
+                        cand_init = pkg_dir / init_name
+                        if cand_init.is_file():
+                            return importlib.util.spec_from_file_location(
+                                fullname, str(cand_init), submodule_search_locations=[str(pkg_dir)]
+                            )
                     # 1. Look for .py file
                     cand_py = search_dir.joinpath(*rel_parts).with_suffix(".py")
                     if cand_py.exists():

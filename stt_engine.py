@@ -46,10 +46,31 @@ except Exception:
         FFMPEG_EXE = "ffmpeg"
 
 try:
+    import importlib
     import importlib.util
+    try:
+        from runtime_auto_updater import boot_activate_and_import, register_package_callbacks
+        boot_activate_and_import("faster_whisper")
+    except Exception:
+        pass
     FASTER_WHISPER_AVAILABLE = importlib.util.find_spec("faster_whisper") is not None
 except Exception:
     FASTER_WHISPER_AVAILABLE = False
+
+
+def _on_faster_whisper_activated(_pkg_dir=None, _ver_str: str = "") -> None:
+    global FASTER_WHISPER_AVAILABLE
+    try:
+        import importlib.util as _iu
+        FASTER_WHISPER_AVAILABLE = _iu.find_spec("faster_whisper") is not None
+    except Exception:
+        pass
+
+
+try:
+    register_package_callbacks("faster_whisper", on_activated=_on_faster_whisper_activated)
+except Exception:
+    pass
 
 try:
     from nisay_transcribe import get_nisay_api_key, transcribe_to_segments as transcribe_with_nisay

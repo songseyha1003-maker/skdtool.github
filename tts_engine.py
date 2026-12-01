@@ -1,13 +1,17 @@
 """
 Khmer Neural TTS Engine for Piseth and Sreymom voices using Edge-TTS
 """
-import sys
-import os
-import re
 import asyncio
 import hashlib
-import subprocess
+import importlib
+import importlib.util
+import inspect
 import json
+import os
+import re
+import subprocess
+import sys
+import threading
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Callable
 
@@ -22,7 +26,41 @@ if hasattr(sys.stderr, "reconfigure"):
     except Exception:
         pass
 
-import edge_tts
+try:
+    from tts_auto_updater import (
+        activate_edge_tts_from_dir as _activate_edge_tts_from_dir,
+        apply_ssl_shield_to_edge_tts as _apply_ssl_shield_to_edge_tts,
+        check_and_update_edge_tts as _check_and_update_edge_tts,
+        get_tts_auto_update_status as _get_tts_auto_update_status,
+        resolve_best_edge_tts_dir as _resolve_best_edge_tts_dir,
+        rollback_runtime_tts as _rollback_runtime_tts,
+        start_background_tts_auto_update as _start_bg_tts_auto_update,
+    )
+    _AUTO_UPDATER_AVAILABLE = True
+except Exception:
+    _AUTO_UPDATER_AVAILABLE = False
+
+_LOADED_EDGE_DIR: Optional[Path] = None
+_LOADED_EDGE_SOURCE: str = "environment"
+
+if _AUTO_UPDATER_AVAILABLE:
+    _best_dir, _LOADED_EDGE_SOURCE, _ = _resolve_best_edge_tts_dir()
+    if _best_dir is not None:
+        _activate_edge_tts_from_dir(_best_dir)
+        _LOADED_EDGE_DIR = _best_dir
+
+try:
+    import edge_tts
+except Exception as _boot_edge_err:
+    if _AUTO_UPDATER_AVAILABLE and _LOADED_EDGE_SOURCE == "runtime_auto":
+        print(f"[TTS Auto-Updater] Boot import failed for runtime package ({_boot_edge_err}); rolling back...")
+        _rb = _rollback_runtime_tts(reason=f"boot_import_failed: {_boot_edge_err}")
+        _best_dir, _LOADED_EDGE_SOURCE, _ = _resolve_best_edge_tts_dir()
+        _LOADED_EDGE_DIR = _best_dir
+        import edge_tts
+    else:
+        raise
+
 from audio_processor import (
     get_ffmpeg_path,
     get_silent_kwargs,
@@ -30,30 +68,39 @@ from audio_processor import (
     load_audio_safely
 )
 
-TTS_ENGINE_VERSION = "7.3.2"
-
-# Universal SSL Shield for Edge-TTS on all client machines
+# Universal SSL Shield for Edge-TTS on all client machines (supports 7.4.2 network.SSL_CTX & legacy _SSL_CTX)
 # Guarantees websocket connections never fail from client antivirus, SSL inspection, or missing certifi certs
+_EDGE_SSL_CTX = None
 try:
     import ssl
     import certifi
-    import edge_tts.communicate
     try:
         _ssl_ctx = ssl.create_default_context(cafile=certifi.where())
     except Exception:
         _ssl_ctx = ssl.create_default_context()
     _ssl_ctx.check_hostname = False
     _ssl_ctx.verify_mode = ssl.CERT_NONE
-    edge_tts.communicate._SSL_CTX = _ssl_ctx
+    _EDGE_SSL_CTX = _ssl_ctx
 except Exception:
     try:
         import ssl
-        import edge_tts.communicate
-        edge_tts.communicate._SSL_CTX = ssl._create_unverified_context()
+        _EDGE_SSL_CTX = ssl._create_unverified_context()
     except Exception:
-        pass
+        _EDGE_SSL_CTX = None
 
-# Supported Khmer Voices (Upgraded to v7.3.2 Neural Multi-Tier Engine)
+_TTS_RUNTIME_LOCK = threading.RLock()
+_ACTIVE_SYNTH_COUNT = 0
+_CONSECUTIVE_RUNTIME_EDGE_FAILURES = 0
+
+TTS_ENGINE_VERSION = "7.4.2"
+_EDGE_COMM_PARAMS: Dict[str, Any] = {}
+_EDGE_HAS_CONNECTOR = False
+_EDGE_HAS_RETRIES = False
+_EDGE_HAS_TIMEOUTS = False
+_EdgeClosedBeforeAudio = None
+_EdgeNoAudioReceived = None
+
+# Supported Khmer Voices (Upgraded to v7.4.2 Neural Multi-Tier Engine)
 VOICES = {
     "piseth": {
         "id": "km-KH-PisethNeural",
@@ -63,7 +110,7 @@ VOICES = {
         "description": "សំឡេងប្រុសមាំ ច្បាស់ ល្អឥតខ្ចោះសម្រាប់តួប្រុស ឬអ្នករៀបរាប់សម្រាយសាច់រឿង",
         "avatar": "👨‍💼",
         "tag": "Male Neural",
-        "version": "1.0.0"
+        "version": TTS_ENGINE_VERSION
     },
     "sreymom": {
         "id": "km-KH-SreymomNeural",
@@ -73,9 +120,134 @@ VOICES = {
         "description": "សំឡេងស្រីស្រទន់ ពីរោះ រស់រវើក ល្អឥតខ្ចោះសម្រាប់តួស្រី និងឈុតមនោសញ្ចេតនា",
         "avatar": "👩‍💼",
         "tag": "Female Neural",
-        "version": "1.0.0"
+        "version": TTS_ENGINE_VERSION
     }
 }
+
+
+def _bind_edge_tts_module(new_dir: Optional[Path] = None, new_source: Optional[str] = None) -> None:
+    """Re-bind edge_tts globals, SSL shield, capabilities, and version metadata cleanly."""
+    global edge_tts, TTS_ENGINE_VERSION
+    global _EDGE_COMM_PARAMS, _EDGE_HAS_CONNECTOR, _EDGE_HAS_RETRIES, _EDGE_HAS_TIMEOUTS
+    global _EdgeClosedBeforeAudio, _EdgeNoAudioReceived
+    global _LOADED_EDGE_DIR, _LOADED_EDGE_SOURCE, _CONSECUTIVE_RUNTIME_EDGE_FAILURES
+
+    with _TTS_RUNTIME_LOCK:
+        edge_tts = importlib.import_module("edge_tts")
+        if new_dir is not None or new_source is not None:
+            _LOADED_EDGE_DIR = new_dir
+            if new_source is not None:
+                _LOADED_EDGE_SOURCE = new_source
+            _CONSECUTIVE_RUNTIME_EDGE_FAILURES = 0
+
+        if _EDGE_SSL_CTX is not None:
+            if _AUTO_UPDATER_AVAILABLE:
+                _apply_ssl_shield_to_edge_tts(_EDGE_SSL_CTX)
+            else:
+                for _mod_name in ("edge_tts.network", "edge_tts.communicate", "edge_tts.voices"):
+                    try:
+                        _mod = __import__(_mod_name, fromlist=["*"])
+                        if hasattr(_mod, "SSL_CTX"):
+                            setattr(_mod, "SSL_CTX", _EDGE_SSL_CTX)
+                        if hasattr(_mod, "_SSL_CTX"):
+                            setattr(_mod, "_SSL_CTX", _EDGE_SSL_CTX)
+                    except Exception:
+                        pass
+
+        try:
+            _EDGE_COMM_PARAMS = dict(inspect.signature(edge_tts.Communicate.__init__).parameters)
+        except Exception:
+            _EDGE_COMM_PARAMS = {}
+
+        _EDGE_HAS_CONNECTOR = "connector" in _EDGE_COMM_PARAMS
+        _EDGE_HAS_RETRIES = "max_retries" in _EDGE_COMM_PARAMS and "retry_delay" in _EDGE_COMM_PARAMS
+        _EDGE_HAS_TIMEOUTS = "connect_timeout" in _EDGE_COMM_PARAMS and "receive_timeout" in _EDGE_COMM_PARAMS
+
+        try:
+            from edge_tts.exceptions import ConnectionClosedBeforeAudio as _CB, NoAudioReceived as _NA
+            _EdgeClosedBeforeAudio = _CB
+            _EdgeNoAudioReceived = _NA
+        except Exception:
+            _EdgeClosedBeforeAudio = None
+            _EdgeNoAudioReceived = None
+
+        TTS_ENGINE_VERSION = getattr(edge_tts, "__version__", "7.4.2") or "7.4.2"
+        VOICES["piseth"]["version"] = TTS_ENGINE_VERSION
+        VOICES["sreymom"]["version"] = TTS_ENGINE_VERSION
+
+
+def _on_tts_runtime_activated(pkg_dir: Optional[Path], version_str: str) -> None:
+    src_tag = "runtime_auto"
+    if _AUTO_UPDATER_AVAILABLE:
+        _, src_tag, _ = _resolve_best_edge_tts_dir()
+    _bind_edge_tts_module(new_dir=pkg_dir, new_source=src_tag)
+
+
+def _sync_staged_edge_tts_if_needed() -> None:
+    if not _AUTO_UPDATER_AVAILABLE:
+        return
+    with _TTS_RUNTIME_LOCK:
+        if _ACTIVE_SYNTH_COUNT > 0:
+            return
+        best_dir, best_source, _ = _resolve_best_edge_tts_dir()
+        if best_dir != _LOADED_EDGE_DIR or best_source != _LOADED_EDGE_SOURCE:
+            _activate_edge_tts_from_dir(best_dir)
+            _bind_edge_tts_module(new_dir=best_dir, new_source=best_source)
+
+
+def _can_hot_swap_tts() -> bool:
+    with _TTS_RUNTIME_LOCK:
+        return _ACTIVE_SYNTH_COUNT == 0
+
+
+def start_tts_auto_updater(delay_sec: float = 4.0) -> None:
+    if _AUTO_UPDATER_AVAILABLE:
+        _start_bg_tts_auto_update(
+            delay_sec=delay_sec,
+            ssl_ctx=_EDGE_SSL_CTX,
+            can_hot_swap=_can_hot_swap_tts,
+            on_activated=_on_tts_runtime_activated,
+        )
+
+
+def check_tts_auto_update_now(force: bool = True) -> Dict[str, Any]:
+    if not _AUTO_UPDATER_AVAILABLE:
+        return {"success": False, "error": "tts_auto_updater module unavailable", "current_version": TTS_ENGINE_VERSION}
+    return _check_and_update_edge_tts(
+        force=force,
+        ssl_ctx=_EDGE_SSL_CTX,
+        run_live_probe=True,
+        can_hot_swap=_can_hot_swap_tts,
+        on_activated=_on_tts_runtime_activated,
+    )
+
+
+def get_tts_runtime_info() -> Dict[str, Any]:
+    if _AUTO_UPDATER_AVAILABLE:
+        info = _get_tts_auto_update_status()
+        info["tts_engine_version"] = TTS_ENGINE_VERSION
+        return info
+    return {
+        "active_source": _LOADED_EDGE_SOURCE,
+        "resolved_version": TTS_ENGINE_VERSION,
+        "loaded_version": TTS_ENGINE_VERSION,
+        "tts_engine_version": TTS_ENGINE_VERSION,
+    }
+
+
+_bind_edge_tts_module(new_dir=_LOADED_EDGE_DIR, new_source=_LOADED_EDGE_SOURCE)
+
+if _AUTO_UPDATER_AVAILABLE:
+    try:
+        from runtime_auto_updater import register_package_callbacks as _register_rt_callbacks
+        _register_rt_callbacks(
+            "edge_tts",
+            can_hot_swap=_can_hot_swap_tts,
+            on_activated=_on_tts_runtime_activated,
+            ssl_ctx=_EDGE_SSL_CTX,
+        )
+    except Exception:
+        pass
 
 CACHE_DIR = Path("cache/audio_cache")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -699,7 +871,8 @@ async def synthesize_khmer_speech(
     output_path: Optional[str] = None,
     use_cache: bool = True,
     emotion: Optional[str] = None,
-    skip_mastering: bool = False
+    skip_mastering: bool = False,
+    connector: Optional[Any] = None
 ) -> str:
     """
     Synthesize Khmer text into speech using Piseth or Sreymom voice.
@@ -807,6 +980,9 @@ async def synthesize_khmer_speech(
             return str(final_output)
         return None
 
+    global _ACTIVE_SYNTH_COUNT, _CONSECUTIVE_RUNTIME_EDGE_FAILURES
+    _sync_staged_edge_tts_if_needed()
+
     # 2. High-Fidelity Edge-TTS Neural Engine with Khmer Khan ('។') Normalization:
     # Edge-TTS rejects ASCII '.', '!', and '\u200b' (NoAudioReceived), while accepting Khmer '។' and clean spaces.
     import random
@@ -827,43 +1003,95 @@ async def synthesize_khmer_speech(
             edge_attempts.append(item)
 
     last_err = None
-    for att_idx, (t_in, r_in, p_in) in enumerate(edge_attempts):
-        try:
-            if final_output.exists():
-                final_output.unlink(missing_ok=True)
-            comm_kwargs: Dict[str, Any] = {"text": t_in, "voice": voice_id}
-            if r_in != "+0%":
-                comm_kwargs["rate"] = r_in
-            if p_in != "+0Hz":
-                comm_kwargs["pitch"] = p_in
-            communicate = edge_tts.Communicate(**comm_kwargs)
-            await asyncio.wait_for(communicate.save(str(final_output)), timeout=12.0)
-            done_path = _finalize_edge_output() if skip_mastering else await asyncio.to_thread(_finalize_edge_output)
-            if done_path:
-                return done_path
-        except Exception as e:
-            last_err = e
-        if att_idx < len(edge_attempts) - 1:
-            await asyncio.sleep(0.15 + random.uniform(0.05, 0.2) * (att_idx + 1))
+    rejected_text: Optional[str] = None
+    with _TTS_RUNTIME_LOCK:
+        _ACTIVE_SYNTH_COUNT += 1
+    try:
+        for att_idx, (t_in, r_in, p_in) in enumerate(edge_attempts):
+            if rejected_text is not None and t_in == rejected_text:
+                continue
+            try:
+                if final_output.exists():
+                    final_output.unlink(missing_ok=True)
+                comm_kwargs: Dict[str, Any] = {"text": t_in, "voice": voice_id}
+                if r_in != "+0%":
+                    comm_kwargs["rate"] = r_in
+                if p_in != "+0Hz":
+                    comm_kwargs["pitch"] = p_in
+                if _EDGE_HAS_CONNECTOR and connector is not None:
+                    comm_kwargs["connector"] = connector
+                if _EDGE_HAS_TIMEOUTS:
+                    comm_kwargs["connect_timeout"] = 8
+                    comm_kwargs["receive_timeout"] = 16
+                if _EDGE_HAS_RETRIES:
+                    comm_kwargs["max_retries"] = 2 if att_idx == 0 else 1
+                    comm_kwargs["retry_delay"] = 0.35 if att_idx == 0 else 0.25
+                communicate = edge_tts.Communicate(**comm_kwargs)
+                wait_sec = 18.0 if (_EDGE_HAS_RETRIES and att_idx == 0) else 14.0
+                await asyncio.wait_for(communicate.save(str(final_output)), timeout=wait_sec)
+                done_path = _finalize_edge_output() if skip_mastering else await asyncio.to_thread(_finalize_edge_output)
+                if done_path:
+                    with _TTS_RUNTIME_LOCK:
+                        _CONSECUTIVE_RUNTIME_EDGE_FAILURES = 0
+                    return done_path
+            except Exception as e:
+                last_err = e
+                if (
+                    _EdgeNoAudioReceived is not None
+                    and isinstance(e, _EdgeNoAudioReceived)
+                    and (_EdgeClosedBeforeAudio is None or not isinstance(e, _EdgeClosedBeforeAudio))
+                ):
+                    rejected_text = t_in
+            if att_idx < len(edge_attempts) - 1:
+                await asyncio.sleep(0.15 + random.uniform(0.05, 0.2) * (att_idx + 1))
+    finally:
+        with _TTS_RUNTIME_LOCK:
+            _ACTIVE_SYNTH_COUNT = max(0, _ACTIVE_SYNTH_COUNT - 1)
 
     # 3. Resilient Tier 2: Instant Google Khmer Neural Failover with Voice Persona Mastering
     print(f"Notice: Edge-TTS synthesis timed out or failed ({last_err}). Engaging Google Khmer Neural Speech Failover for '{cleaned_text[:30]}'...")
+    failover_path: Optional[str] = None
     try:
         g_res = await asyncio.to_thread(synthesize_via_google_khmer_api, cleaned_text, voice, str(final_output))
         if g_res and Path(g_res).exists() and Path(g_res).stat().st_size > 250:
             if skip_mastering or await asyncio.to_thread(is_valid_audible_audio, g_res):
-                return str(g_res)
+                failover_path = str(g_res)
     except Exception as g_err:
         print(f"Google Khmer failover note: {g_err}")
 
-    # Fallback attempt with conversational filler if original text was rejected
-    affirmative = "បាទ" if voice_id == VOICES["piseth"]["id"] else "ចាស"
-    try:
-        g_res2 = await asyncio.to_thread(synthesize_via_google_khmer_api, affirmative, voice, str(final_output))
-        if g_res2 and await asyncio.to_thread(is_valid_audible_audio, g_res2):
-            return str(g_res2)
-    except Exception:
-        pass
+    if not failover_path:
+        affirmative = "បាទ" if voice_id == VOICES["piseth"]["id"] else "ចាស"
+        try:
+            g_res2 = await asyncio.to_thread(synthesize_via_google_khmer_api, affirmative, voice, str(final_output))
+            if g_res2 and await asyncio.to_thread(is_valid_audible_audio, g_res2):
+                failover_path = str(g_res2)
+        except Exception:
+            pass
+
+    # Auto-Rollback if an auto-updated runtime package fails API/protocol while internet (Google failover) works
+    if _AUTO_UPDATER_AVAILABLE and _LOADED_EDGE_SOURCE == "runtime_auto" and last_err is not None:
+        is_api_err = isinstance(last_err, (AttributeError, TypeError, ImportError, SyntaxError))
+        should_rollback = False
+        with _TTS_RUNTIME_LOCK:
+            _CONSECUTIVE_RUNTIME_EDGE_FAILURES += 1
+            if is_api_err or (failover_path is not None and _CONSECUTIVE_RUNTIME_EDGE_FAILURES >= 3):
+                should_rollback = True
+        if should_rollback:
+            try:
+                rb = await asyncio.to_thread(
+                    _rollback_runtime_tts,
+                    f"runtime_auto_failed ({type(last_err).__name__}: {last_err})",
+                    _on_tts_runtime_activated,
+                )
+                print(
+                    f"[TTS Auto-Rollback] Reverted edge-tts from {rb.get('rolled_back_from')} "
+                    f"to {rb.get('restored_version')} ({rb.get('restored_source')})."
+                )
+            except Exception as rb_err:
+                print(f"[TTS Auto-Rollback] Note: {rb_err}")
+
+    if failover_path:
+        return failover_path
 
     if final_output.exists():
         final_output.unlink(missing_ok=True)
@@ -903,7 +1131,7 @@ def recover_khmer_speech_sync(text: str, voice: str = "piseth", output_path: str
         if in_running_loop:
             import concurrent.futures
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                res = pool.submit(lambda: asyncio.run(_run_synth())).result(timeout=60)
+                res = pool.submit(lambda: asyncio.run(_run_synth())).result(timeout=75)
         else:
             res = asyncio.run(_run_synth())
 
@@ -1018,6 +1246,7 @@ async def batch_synthesize(
     Synthesize dialogue items using authentic, natural Piseth & Sreymom neural voices.
     Uses true async concurrency (Semaphore=10) + single-pass studio DSP & lip-sync tempo alignment.
     """
+    _sync_staged_edge_tts_if_needed()
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     # Cap concurrent Edge-TTS WebSockets to prevent Microsoft throttling / NoAudioReceived bursts
@@ -1026,6 +1255,17 @@ async def batch_synthesize(
     total_items = len(dialogue_items)
     completed_count = 0
     progress_lock = asyncio.Lock()
+
+    shared_connector = None
+    if _EDGE_HAS_CONNECTOR:
+        try:
+            import aiohttp
+            conn_kwargs: Dict[str, Any] = {"limit": 10}
+            if _EDGE_SSL_CTX is not None:
+                conn_kwargs["ssl"] = _EDGE_SSL_CTX
+            shared_connector = aiohttp.TCPConnector(**conn_kwargs)
+        except Exception:
+            shared_connector = None
 
     async def _process_item(item: Dict[str, Any], index: int) -> Dict[str, Any]:
         nonlocal completed_count
@@ -1066,7 +1306,8 @@ async def batch_synthesize(
                         pitch_hz=pitch,
                         output_path=str(line_audio_path),
                         emotion=None,
-                        skip_mastering=True
+                        skip_mastering=True,
+                        connector=shared_connector
                     )
 
                 if reused_cache:
@@ -1100,7 +1341,8 @@ async def batch_synthesize(
                         output_path=str(line_audio_path),
                         use_cache=False,
                         emotion=None,
-                        skip_mastering=False
+                        skip_mastering=False,
+                        connector=shared_connector
                     )
                     final_dur = await asyncio.to_thread(trim_and_fit_voice_audio, audio_file, avail_dur, True)
 
@@ -1150,9 +1392,16 @@ async def batch_synthesize(
                             pass
                 return item_copy
 
-    tasks = [_process_item(item, idx) for idx, item in enumerate(dialogue_items)]
-    results = await asyncio.gather(*tasks)
-    return results
+    try:
+        tasks = [_process_item(item, idx) for idx, item in enumerate(dialogue_items)]
+        results = await asyncio.gather(*tasks)
+        return results
+    finally:
+        if shared_connector is not None:
+            try:
+                await shared_connector.close()
+            except Exception:
+                pass
 
 
 def get_available_voices() -> Dict[str, Any]:
