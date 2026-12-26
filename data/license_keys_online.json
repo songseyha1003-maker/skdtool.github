@@ -55,25 +55,26 @@
     "raw_payload": "CUSTOM:09935A76E7AE4525:Pon Akara",
     "signature": "CUSTOM_ADMIN",
     "status": "ACTIVE",
-    "last_active": "2026-12-21 14:46:57",
-    "use_count": 185,
+    "last_active": "2026-12-22 17:45:18",
+    "use_count": 356,
     "last_active_hwid": "09935A76E7AE4525"
   },
   "SN-7D-514B-9999-F106-53D706": {
     "license_key": "SN-7D-514B-9999-F106-53D706",
     "client_name": "E53CEFB948DFC356",
-    "plan": "7D",
+    "plan": "PRO 7D",
     "duration_days": 7,
     "created_at": "2026-12-17 08:07:58",
-    "expires_at": "2026-12-24",
-    "expiry_timestamp": 1798156799,
+    "expires_at": "2027-01-02",
+    "expiry_timestamp": 1798909199,
     "bound_hwid": "ANY",
     "raw_payload": "SN:7D:514B:9999:F106",
     "signature": "53D706",
     "status": "ACTIVE",
     "last_active": "2026-12-17 08:08:04",
     "use_count": 1,
-    "last_active_hwid": "E53CEFB948DFC356"
+    "last_active_hwid": "E53CEFB948DFC356",
+    "last_renewed": "2026-12-26 15:20:41"
   },
   "SN-30D-5129-5580-C9CC-704A7D": {
     "license_key": "SN-30D-5129-5580-C9CC-704A7D",
