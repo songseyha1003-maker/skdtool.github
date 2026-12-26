@@ -59,6 +59,19 @@
     "use_count": 356,
     "last_active_hwid": "09935A76E7AE4525"
   },
+  "E53CEFB948DFC356": {
+    "license_key": "E53CEFB948DFC356",
+    "client_name": "Sal",
+    "plan": "7D",
+    "duration_days": 7,
+    "created_at": "2026-12-26 15:22:40",
+    "expires_at": "2027-01-02",
+    "expiry_timestamp": 1798934399,
+    "bound_hwid": "ANY",
+    "raw_payload": "CUSTOM:E53CEFB948DFC356:Sal",
+    "signature": "CUSTOM_ADMIN",
+    "status": "ACTIVE"
+  },
   "SN-30D-5129-5580-C9CC-704A7D": {
     "license_key": "SN-30D-5129-5580-C9CC-704A7D",
     "client_name": "Bong Nak",
