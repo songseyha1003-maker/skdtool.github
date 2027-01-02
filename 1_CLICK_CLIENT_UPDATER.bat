@@ -1,12 +1,12 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title SN TOOL - 1-Click Client Updater (Upgrade to v2.1.0)
+title SN TOOL - 1-Click Client Updater (Upgrade to v2.1.2)
 color 0b
 cls
 
 echo ========================================================================
-echo  🎬 SN TOOL - 1-CLICK CLIENT UPDATER (v2.1.0+)
+echo  🎬 SN TOOL - 1-CLICK CLIENT UPDATER (v2.1.2+)
 echo  🎬 1080p Video+Audio Downloader + Hardened SHA-256 OTA Updater
 echo ========================================================================
 echo.

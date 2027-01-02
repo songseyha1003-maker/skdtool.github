@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "updated_at": "2027-01-02",
+  "vod_search_apis": [
+    {"name": "Modu", "url": "https://www.moduzy.com/api.php/provide/vod/", "enabled": true},
+    {"name": "Lzizy", "url": "https://cj.lziapi.com/api.php/provide/vod/", "enabled": true},
+    {"name": "Hongniu", "url": "https://www.hongniuzy2.com/api.php/provide/vod/", "enabled": true},
+    {"name": "Guangsu", "url": "https://api.guangsuapi.com/api.php/provide/vod/", "enabled": true},
+    {"name": "Uku", "url": "https://api.ukuapi.com/api.php/provide/vod/", "enabled": true},
+    {"name": "Baofen", "url": "https://bfzyapi.com/api.php/provide/vod/", "enabled": true},
+    {"name": "FFm3u8", "url": "https://cj.ffzyapi.com/api.php/provide/vod/", "enabled": true},
+    {"name": "Jinying", "url": "https://jinyingzy.com/provide/vod/", "enabled": true},
+    {"name": "Ikun", "url": "https://ikunzyapi.com/api.php/provide/vod/", "enabled": true}
+  ],
+  "vod_short_feeds": [
+    {"name": "Modu", "url": "https://www.moduzy.com/api.php/provide/vod/", "type_id": 38, "enabled": true},
+    {"name": "Lzizy", "url": "https://cj.lziapi.com/api.php/provide/vod/", "type_id": 46, "enabled": true},
+    {"name": "Guangsu", "url": "https://api.guangsuapi.com/api.php/provide/vod/", "type_id": 31, "enabled": true},
+    {"name": "Baofen", "url": "https://bfzyapi.com/api.php/provide/vod/", "type_id": 58, "enabled": true},
+    {"name": "Hongniu", "url": "https://www.hongniuzy2.com/api.php/provide/vod/", "type_id": 30, "enabled": true},
+    {"name": "Ikun", "url": "https://ikunzyapi.com/api.php/provide/vod/", "type_id": 45, "enabled": true}
+  ],
+  "shortmax_api_base": "https://shortweb.shorttv.live/app-api/app",
+  "notes": "Update any VOD CDN domain, type_id, or ShortMax API base here and push to GitHub. All SN TOOL clients auto-sync within 6 hours with zero app reinstall."
+}

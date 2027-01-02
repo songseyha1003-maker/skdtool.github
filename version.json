@@ -1,10 +1,10 @@
 {
-  "version": "2.1.0",
+  "version": "2.1.2",
   "app_name": "SN TOOL",
-  "release_date": "2026-12-01",
-  "title": "SN TOOL - Official Release v2.1.0 (Universal Self-Updating AI & Media Engines + TTS v7.4.2)",
-  "subtitle": "All-in-one self-healing runtime v2.1.0 with automatic PyPI SHA-256 updates, isolated smoke-testing & auto-rollback across Edge-TTS 7.4.2, yt-dlp 2026.11.23, certifi, Whisper, FFmpeg 9.0.2 & Gemini SDK 3.6.1.",
-  "release_notes": "• 🔄 Universal 6-Engine Auto-Updater (PyPI SHA-256 + Smoke-Test + Auto-Rollback): Automatically updates edge-tts, yt-dlp, certifi, faster-whisper, imageio-ffmpeg, and google-genai in the background with cryptographic verification, sandboxed smoke-testing, busy-safe deferral, and multi-step auto-rollback.\n• 🎙️ Upgraded TTS Voice Engine v7.4.2 (edge-tts 7.4.2): Bundles Microsoft Edge-TTS 7.4.2 with WebSocket retry/timeout resilience & automatic Google Khmer Neural failover for reliable Piseth & Sreymom dubbing.\n• ⚡ Upgraded Core Media & AI Stack: Bundled yt-dlp 2026.11.23, certifi 2026.11.20, faster-whisper 1.2.1, google-genai 3.6.1, and FFmpeg 9.0.2 compatibility (rubberband, loudnorm, atempo).\n• 🎬 Background Live VOD Catalog Auto-Sync & System Runtime APIs: Refreshes live short-drama catalogs automatically and adds /api/system/runtime-updates/* endpoints.",
+  "release_date": "2027-01-02",
+  "title": "SN TOOL - Official Release v2.1.2 (GPU NVENC Render, Turbo Smooth Preview, Studio Audio Pro & Cloud Auto-Sync)",
+  "subtitle": "Major performance & quality upgrade v2.1.2: GPU hardware encoding (NVENC/QSV/AMF), 8-thread RAM preview cache + 1x/1.5x/2x speed, Broadcast RMS & voice-specific EQ, 2D Wiener + ONNX vocal separation, 6-CDN Cloud Auto-Sync, FreeReels/AnyReel engine, and security hardening.",
+  "release_notes": "• ⚡ GPU Hardware Video Rendering: Auto-detects NVIDIA NVENC / Intel QSV / AMD AMF with automatic CPU fallback (3–5x faster 1080p renders while preserving all overlays & subtitles).\n• 🎬 Turbo Smooth Video Preview: 8-thread whole-episode RAM LRU cache (96MB), debounced seeking, HLS error auto-recovery, sleek compact player controls, and 1x / 1.5x / 2x preview speed.\n• 🎙️ Broadcast Studio Khmer Dubbing: Eliminates double time-stretching, adds Broadcast RMS leveling (-16.5 dBFS), dedicated Piseth/Sreymom studio EQ, fixes Cloud STT male/female voice swap, and upgrades Khmer billions (ពាន់លាន / 亿) & clock time reading.\n• 🎵 2-Tier Pro Vocal & BGM Separation: Single-pass 2D Time-Frequency Wiener dual-stem engine plus built-in ONNX MDX-Net AI support.\n• ☁️ 6-CDN Live Sync, Cloud Remote Sources & FreeReels/AnyReel Engine: Auto-syncs 6 fast short-drama CDNs, prioritizes playable dramas first, caches discovered mirrors permanently, and hot-syncs CDN domains via remote_sources.json.\n• 🛡️ Security & Stability Hardening: Hardened /media/ allowlist, localhost-only CORS & OTA URL allowlist, salted SHA-256 master key verification, masked API keys, and 24/24 verified smoke & E2E tests.",
   "download_url": "https://raw.githubusercontent.com/songseyha1003-maker/skdtool.github/main/SN_TOOL_UPDATE.zip",
   "channel": "stable"
 }
